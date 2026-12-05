@@ -1,0 +1,61 @@
+:root {
+  /* YooKassa 01 — Primitives & 02 — Semantics */
+  --yk-bg-page: #F7FAFC;
+  --yk-bg-surface: #FFFFFF;
+  --yk-bg-subtle: #F6F7F9;
+  --yk-bg-muted: #F2F3F5;
+  --yk-bg-brand-tint: #DFEFFF;
+  --yk-bg-brand-soft: #F5FAFF;
+  --yk-bg-dark: #0E1930;
+
+  --yk-text-primary: #0A2540;
+  --yk-text-secondary: rgba(10, 37, 64, 0.72);
+  --yk-text-muted: #607590;
+  --yk-text-link: #0077FF;
+  --yk-text-inverse: #FFFFFF;
+
+  --yk-action-primary: #0070F0;
+  --yk-action-primary-hover: #0066DB;
+  --yk-action-primary-press: #0062D1;
+  --yk-action-master: #0A2540;
+  --yk-action-secondary: #E4E9F1;
+  --yk-action-secondary-hover: #D4DBE8;
+  --yk-payment-accent: #FFDD2D;
+
+  --yk-border-light: #E4E9F1;
+  --yk-border-default: #D4DBE8;
+
+  --yk-success: #009973;
+  --yk-success-light: #00B286;
+  --yk-success-bg: #E6F7F2;
+  --yk-warning: #FF9500;
+  --yk-warning-bg: #FFF4E5;
+  --yk-alert: #F00000;
+  --yk-alert-bg: #FEECEC;
+
+  /* Typography */
+  --yk-font-sans: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --yk-font-mono: 'Martian Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Spacing */
+  --yk-space-xxxs: 2px;
+  --yk-space-xxs: 4px;
+  --yk-space-xs: 8px;
+  --yk-space-s: 12px;
+  --yk-space-m: 16px;
+  --yk-space-l: 20px;
+  --yk-space-xl: 24px;
+  --yk-space-xxl: 32px;
+  --yk-space-xxxl: 40px;
+
+  /* Radii */
+  --yk-radius-s: 4px;
+  --yk-radius-control: 8px;
+  --yk-radius-inner: 12px;
+  --yk-radius-card: 20px;
+  --yk-radius-pill: 100px;
+
+  /* Shadows */
+  --yk-shadow-card: 0 2px 12px rgba(10, 37, 64, 0.04), 0 1px 2px rgba(10, 37, 64, 0.04);
+  --yk-shadow-elevated: 0 12px 32px rgba(10, 37, 64, 0.1), 0 2px 6px rgba(10, 37, 64, 0.05);
+}
