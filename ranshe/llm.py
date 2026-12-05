@@ -14,6 +14,15 @@ class AssistantMessage:
     arguments: dict | None = None
 
 
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(part if isinstance(part, str) else part.get("text", "") for part in content)
+    if not isinstance(content, str):
+        return ""
+    return content.strip()
+
+
 def read_assistant_message(body: bytes) -> AssistantMessage:
     """Only a completed native function call can request an application action."""
     try:
@@ -23,7 +32,7 @@ def read_assistant_message(body: bytes) -> AssistantMessage:
         if reason == "stop":
             content = message["content"]
             if isinstance(content, list):
-                content = "".join(p if isinstance(p, str) else p.get("text", "") for p in content)
+                content = "".join(part if isinstance(part, str) else part.get("text", "") for part in content)
             if (not message.get("function_call") and not message.get("tool_calls")
                     and isinstance(content, str)):
                 return AssistantMessage(content.strip())
@@ -38,8 +47,8 @@ def read_assistant_message(body: bytes) -> AssistantMessage:
         if isinstance(args, str):
             args = json.loads(args)
         if isinstance(name, str) and isinstance(args, dict):
-            return AssistantMessage("", name, args)
-    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return AssistantMessage(_message_text(message), name, args)
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
         pass
     raise PrecheckError("Модель не завершила ответ. Попробуйте ещё раз.")
 

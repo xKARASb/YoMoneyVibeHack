@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from ranshe.clock import moment_iso
+from ranshe.constraints import SCHEMA as CONSTRAINT_SCHEMA
 from ranshe.models import Business
 
 SCHEMA = """
@@ -123,6 +124,7 @@ def connect(path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    conn.executescript(CONSTRAINT_SCHEMA)
     case_columns = {row[1] for row in conn.execute("PRAGMA table_info(cases)")}
     if "offer_expires_at" not in case_columns:
         conn.execute("ALTER TABLE cases ADD COLUMN offer_expires_at TEXT")

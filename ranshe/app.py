@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ranshe.channels import DeliveryLog, channel_for
 from ranshe.clock import MOSCOW, format_moment, moment_iso
+from ranshe.constraints import constraints_for_clients, load_constraints, save_constraint
 from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
@@ -560,6 +561,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
             "payment_available": payment is None or payment["client_id"] == person.id,
             "payment_status": payment["status"] if payment and payment["client_id"] == person.id else None,
             "offer_status": intent, "status_detail": reply,
+            "constraints": load_constraints(conn, business["id"], person.id, _moment_now()),
             "history": [
                 {"role": row["role"], "text": re.sub(r"https?://\S+", "[ссылка]", row["body"])[:800]}
                 for row in reversed(recent)
@@ -575,6 +577,8 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     can_accept = intent == "open"
     if can_accept:
         intent = decision.action
+    if decision.constraint:
+        save_constraint(conn, business["id"], person.id, decision.constraint, _moment_now())
     conn.execute(
         "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
         (decision.action if can_accept else None, decision.source, client_event_id),
@@ -1240,6 +1244,7 @@ def _slot_gone_text(name: str, slot: datetime, later: datetime | None) -> str:
 
 
 def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
+    _use_clock(app)
     conn = store.conn
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
     if case is None:
@@ -1335,6 +1340,12 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
             ).fetchall()
         ],
         "told_slot_gone": told,
+        "constraints": constraints_for_clients(
+            conn,
+            business["id"],
+            [row["client_id"] for row in dialogues],
+            _moment_now(),
+        ),
         "events": [
             {
                 "kind": event["kind"],
