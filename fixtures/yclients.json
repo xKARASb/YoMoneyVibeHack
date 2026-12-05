@@ -1,0 +1,78 @@
+{
+  "source": "synthetic-yclients",
+  "note": "Синтетическое расписание двух бизнесов. Это не живой аккаунт YCLIENTS и не вебхук.",
+  "businesses": [
+    {
+      "id": "clinic-svetlaya",
+      "kind": "clinic",
+      "name": "Клиника «Светлая»",
+      "city": "Санкт-Петербург",
+      "deposit_rate": "0.05",
+      "service": {
+        "id": "svc-therapy",
+        "name": "Первичный приём терапевта",
+        "price": "6800.00",
+        "currency": "RUB",
+        "duration_minutes": 30
+      },
+      "freed_slot": {
+        "appointment_id": "apt-clinic-freed",
+        "offset_hours": 2,
+        "specialist": "Ольга Белова",
+        "cancelled_client_id": "cl-pavel",
+        "cancelled_client_name": "Павел Ершов"
+      },
+      "people": [
+        {"id": "cl-pavel", "name": "Павел Ершов", "has_telegram": false, "phone": "+79000000000", "email": null, "script": []},
+        {"id": "cl-oleg", "name": "Олег Ближний", "has_telegram": true, "phone": null, "email": null, "script": []},
+        {"id": "cl-nina", "name": "Нина Другая", "has_telegram": false, "phone": null, "email": "nina@example.invalid", "script": []},
+        {"id": "cl-marina", "name": "Марина Ковалёва", "has_telegram": true, "phone": "+79000000001", "email": "marina@example.invalid", "script": [{"say": "Не смогу, оставлю свою запись"}]},
+        {"id": "cl-ilya", "name": "Илья Петров", "has_telegram": false, "phone": "+79000000002", "email": null, "script": [{"say": "Беру это время"}, {"pay": true}]},
+        {"id": "cl-sveta", "name": "Светлана Орлова", "has_telegram": false, "phone": null, "email": "sveta@example.invalid", "script": []}
+      ],
+      "visits": [
+        {"id": "apt-clinic-soon", "client_id": "cl-oleg", "service_id": "svc-therapy", "offset_days": 1},
+        {"id": "apt-clinic-other", "client_id": "cl-nina", "service_id": "svc-uzd", "offset_days": 20},
+        {"id": "apt-clinic-marina", "client_id": "cl-marina", "service_id": "svc-therapy", "offset_days": 21},
+        {"id": "apt-clinic-ilya", "client_id": "cl-ilya", "service_id": "svc-therapy", "offset_days": 30},
+        {"id": "apt-clinic-sveta", "client_id": "cl-sveta", "service_id": "svc-therapy", "offset_days": 45}
+      ]
+    },
+    {
+      "id": "barbershop-ugol",
+      "kind": "barbershop",
+      "name": "Барбершоп «Угол»",
+      "city": "Санкт-Петербург",
+      "deposit_rate": "0.05",
+      "service": {
+        "id": "svc-cut",
+        "name": "Мужская стрижка",
+        "price": "2400.00",
+        "currency": "RUB",
+        "duration_minutes": 45
+      },
+      "freed_slot": {
+        "appointment_id": "apt-barber-freed",
+        "offset_hours": 2,
+        "specialist": "Кирилл Орлов",
+        "cancelled_client_id": "cl-denis",
+        "cancelled_client_name": "Денис Волков"
+      },
+      "people": [
+        {"id": "cl-denis", "name": "Денис Волков", "has_telegram": false, "phone": "+79000000010", "email": null, "script": []},
+        {"id": "cl-zavtra", "name": "Павел Завтрашний", "has_telegram": false, "phone": "+79000000011", "email": null, "script": []},
+        {"id": "cl-beard", "name": "Роман Бороды", "has_telegram": false, "phone": null, "email": "roman@example.invalid", "script": []},
+        {"id": "cl-artem", "name": "Артём Сафин", "has_telegram": true, "phone": null, "email": null, "script": [{"say": "Уже не успею, в следующий раз предложите"}]},
+        {"id": "cl-lena", "name": "Лена Григорьева", "has_telegram": false, "phone": null, "email": "lena@example.invalid", "script": [{"say": "Беру это время"}, {"pay": true}]},
+        {"id": "cl-gleb", "name": "Глеб Никитин", "has_telegram": false, "phone": "+79000000012", "email": null, "script": []}
+      ],
+      "visits": [
+        {"id": "apt-barber-soon", "client_id": "cl-zavtra", "service_id": "svc-cut", "offset_days": 1},
+        {"id": "apt-barber-other", "client_id": "cl-beard", "service_id": "svc-beard", "offset_days": 20},
+        {"id": "apt-barber-artem", "client_id": "cl-artem", "service_id": "svc-cut", "offset_days": 18},
+        {"id": "apt-barber-lena", "client_id": "cl-lena", "service_id": "svc-cut", "offset_days": 27},
+        {"id": "apt-barber-gleb", "client_id": "cl-gleb", "service_id": "svc-cut", "offset_days": 40}
+      ]
+    }
+  ]
+}
