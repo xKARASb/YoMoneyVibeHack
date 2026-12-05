@@ -3,4 +3,4 @@ Description=Renew the public Ranshe TLS certificate
 After=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/opt/ranshe-certbot/bin/certbot renew --cert-name ranshe-public --quiet
+ExecStart=/opt/ranshe-certbot/bin/certbot renew --quiet
