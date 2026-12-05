@@ -247,6 +247,17 @@ textarea {
   text-decoration: none;
 }
 
+.yk-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.yk-btn:focus-visible,
+.yk-nav-link:focus-visible,
+.yc-slot-card:focus-visible {
+  outline: 2px solid var(--yk-action-primary);
+  outline-offset: 2px;
+}
+
 .yk-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;

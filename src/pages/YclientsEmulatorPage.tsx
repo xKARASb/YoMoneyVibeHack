@@ -51,6 +51,15 @@ export function YclientsEmulatorPage({ search, onNavigate }: YclientsEmulatorPag
     loadFeed();
   }, [loadFeed]);
 
+  useEffect(() => {
+    if (!selectedVisit) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedVisit(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedVisit]);
+
   function updateQuery(companyId: number, date: string) {
     const q = new URLSearchParams();
     q.set('company_id', String(companyId));

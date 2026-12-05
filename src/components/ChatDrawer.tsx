@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { sendChatMessage, type CaseDialogue, type CaseEvent } from '../api';
 import { formatChannel, formatIntent } from '../utils/format';
 import { StatusBadge } from './StatusBadge';
@@ -14,6 +14,14 @@ export function ChatDrawer({ dialogue, events, onClose, onMessageSent }: ChatDra
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const clientEvents = events.filter(
     (e) => e.client_id === dialogue.client_id || e.client_name === dialogue.client_name
