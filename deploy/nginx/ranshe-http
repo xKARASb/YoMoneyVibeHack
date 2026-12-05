@@ -1,0 +1,6 @@
+server {
+    listen 80;
+    server_name 153.51.170.177;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/ranshe-acme; }
+    location / { return 308 https://153.51.170.177$request_uri; }
+}
