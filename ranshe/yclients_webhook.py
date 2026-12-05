@@ -1,4 +1,4 @@
-"""YCLIENTS record webhook. No live account: nothing here calls the YCLIENTS API.
+"""YCLIENTS record webhook. This module only accepts the event.
 
 The body is the record event from YCLIENTS: company_id, resource "record",
 resource_id, status create/update/delete, and data. Each delivery is stored

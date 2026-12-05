@@ -51,6 +51,36 @@ python3 -m unittest discover -s tests
 
 `OPENAI_API_KEY` или `LLM_API_KEY` нужен только для неясной фразы клиента. «Не смогу» и «беру» разбираются без модели.
 
+## Эмулятор YCLIENTS
+
+Живой кабинет разработчика для этого среза не нужен. Эмулятор говорит на тех же путях, что `https://api.yclients.ru`: компания, услуги, сотрудники, клиенты, записи, `book_dates`, `book_times` и `hooks_settings`. Внутри SQLite с клиникой и барбершопом из фикстуры. Отмена записи шлёт вебхук `resource=record`, который уже принимает приложение.
+
+Из корня репозитория, в отдельном процессе:
+
+```bash
+python -m ranshe.yclients_emulator
+```
+
+Журнал: `http://127.0.0.1:8001/`. Кнопка «Отменить запись» снимает слот и пишет событие в лог на этой же странице. Лог обновляется сам: метод, путь, заголовки с замаскированными токенами, тело запроса и исходящий вебхук.
+
+Приложение смотрит на эмулятор, если заданы переменные. Диалог по-прежнему разбирает GigaChat или локальные фразы. Через API уходят только чтение расписания и запись переноса.
+
+```bash
+YCLIENTS_BASE_URL=http://127.0.0.1:8001 \
+YCLIENTS_PARTNER_TOKEN=emulator-partner \
+YCLIENTS_USER_TOKEN=emulator-user \
+YCLIENTS_COMPANIES=clinic-svetlaya=997441,barbershop-ugol=88001 \
+python -m uvicorn ranshe.asgi:app --host 127.0.0.1 --port 8000
+```
+
+Без этих переменных расписание остаётся в SQLite приложения, как в precheck. Для боевого YCLIENTS меняется только базовый адрес и токены: `YCLIENTS_BASE_URL=https://api.yclients.ru`. Партнёрский токен и пользовательский токен в репозиторий не кладутся. У эмулятора без переменных окружения локальные значения `emulator-partner`, `emulator-user` и логин `demo@ranshe.invalid`. Порт эмулятора — `YCLIENTS_EMULATOR_PORT` (по умолчанию 8001). Куда слать вебхук — `YCLIENTS_EMULATOR_WEBHOOK` (по умолчанию `http://127.0.0.1:8000/yclients/webhook`).
+
+Проверка, включая контракт клиента и сквозной путь через эмулятор:
+
+```bash
+python -m unittest discover -s tests
+```
+
 ## GigaChat для ответов клиентов
 
 Скопируйте `.env.example` в `.env` в корне проекта. Заполните `GIGACHAT_CLIENT_ID` и `GIGACHAT_CLIENT_SECRET` из кабинета Сбера или передайте готовый Authorization Key через `GIGACHAT_CREDENTIALS`. Системное окружение имеет приоритет над одноимёнными значениями файла. Для общего стенда задайте ключ в закрытых секретах серверного процесса. Локальный `.env` исключён из Git.
