@@ -12,11 +12,37 @@ server {
     add_header Referrer-Policy no-referrer always;
     add_header Cache-Control "no-store" always;
     if ($ranshe_cross_site_write) { return 403; }
+
+    # The app is the site. / opens the admin panel. /health stays public.
     location = / { return 302 /admin; }
     location = /health {
         auth_basic off;
         proxy_pass http://127.0.0.1:8000;
     }
+
+    # Journal only. The app keeps /yclients/webhook and /yclients/appointments.
+    location = /yclients {
+        return 301 /yclients/;
+    }
+    location = /yclients/ {
+        proxy_set_header Host 153.51.170.177;
+        proxy_set_header Authorization "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Prefix /yclients;
+        proxy_read_timeout 75s;
+        proxy_pass http://127.0.0.1:8001/;
+    }
+    location /yclients/journal/ {
+        proxy_set_header Host 153.51.170.177;
+        proxy_set_header Authorization "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Prefix /yclients;
+        proxy_read_timeout 75s;
+        proxy_pass http://127.0.0.1:8001/journal/;
+    }
+
     location / {
         proxy_set_header Host 153.51.170.177;
         proxy_set_header Authorization "";

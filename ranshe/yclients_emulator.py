@@ -8,6 +8,13 @@ sends the record webhook the app already accepts.
 This is not a YCLIENTS account. The partner token, user token, and password
 are local stand-ins. Leave them unset and the emulator uses the demo values
 below. Point the app at this process with YCLIENTS_BASE_URL.
+
+The process itself always serves the API and the journal at the root, so
+YCLIENTS_BASE_URL stays http://127.0.0.1:8001. Behind nginx the journal is
+mounted at a prefix (deploy uses /yclients/). Pass that prefix as
+X-Forwarded-Prefix, as root_path, or as YCLIENTS_EMULATOR_ROOT_PATH. Page
+links, the cancel form, the redirect, and the request-log poll then stay
+under the prefix. The API paths the app calls are unchanged.
 """
 
 import hmac
@@ -149,6 +156,7 @@ def create_emulator(
     user_password = password or str(settings.get("YCLIENTS_PASSWORD") or "") or DEMO_PASSWORD
     if webhook_url is None:
         webhook_url = str(settings.get("YCLIENTS_EMULATOR_WEBHOOK") or "http://127.0.0.1:8000/yclients/webhook")
+    root_prefix = _normalize_prefix(str(settings.get("YCLIENTS_EMULATOR_ROOT_PATH") or ""))
     businesses = load_businesses(fixture_path or default_fixture_path(), now=moment)
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -165,6 +173,7 @@ def create_emulator(
     state.seed_day = moment.astimezone(MOSCOW).date().isoformat()
     state.deliver = deliver or _urllib_deliver
     state.inline_deliver = deliver is not None
+    state.root_prefix = root_prefix
 
     @app.exception_handler(ApiError)
     async def api_error(_request: Request, exc: ApiError):
@@ -192,21 +201,24 @@ def create_emulator(
         return response
 
     @app.get("/", response_class=HTMLResponse)
-    def journal(company_id: int | None = None, date: str | None = None):
+    def journal(request: Request, company_id: int | None = None, date: str | None = None):
+        prefix = _public_prefix(request, state.root_prefix)
         with state.lock:
-            page = _page(conn, company_id, date, state.seed_day)
+            page = _page(conn, company_id, date, state.seed_day, prefix)
         return HTMLResponse(page)
 
     @app.get("/journal/feed")
-    def feed(company_id: int | None = None, date: str | None = None):
+    def feed(request: Request, company_id: int | None = None, date: str | None = None):
+        prefix = _public_prefix(request, state.root_prefix)
         with state.lock:
-            return _feed(conn, company_id, date, state.seed_day)
+            return _feed(conn, company_id, date, state.seed_day, prefix)
 
     @app.post("/journal/cancel/{company_id}/{record_id}")
-    def journal_cancel(company_id: int, record_id: int, date: str | None = None):
+    def journal_cancel(company_id: int, record_id: int, request: Request, date: str | None = None):
         _remove(app, company_id, record_id)
         day = date or state.seed_day
-        return RedirectResponse(f"/?company_id={company_id}&date={day}", status_code=303)
+        prefix = _public_prefix(request, state.root_prefix)
+        return RedirectResponse(f"{prefix}/?company_id={company_id}&date={day}", status_code=303)
 
     @app.post("/api/v1/auth")
     async def auth(request: Request):
@@ -1315,12 +1327,51 @@ def _redact_body(raw: bytes):
     return data
 
 
-def _page(conn, company_id: int | None, date: str | None, seed_day: str) -> str:
-    feed = _feed(conn, company_id, date, seed_day)
+_PREFIX = re.compile(r"^/[A-Za-z0-9._/-]*$")
+
+
+def _normalize_prefix(raw: str) -> str:
+    """Turn a public mount path into a prefix with no trailing slash.
+
+    Empty means the journal is served at /. Anything that is not a single
+    absolute path is ignored so a bad proxy header cannot rewrite links.
+    """
+
+    prefix = (raw or "").strip()
+    if not prefix or prefix == "/":
+        return ""
+    if not prefix.startswith("/"):
+        prefix = "/" + prefix
+    prefix = prefix.rstrip("/")
+    if not prefix or ".." in prefix.split("/") or "//" in prefix or _PREFIX.fullmatch(prefix) is None:
+        return ""
+    return prefix
+
+
+def _public_prefix(request: Request, fallback: str) -> str:
+    """Prefix for links on this request.
+
+    Nginx sets X-Forwarded-Prefix when it strips the mount path. root_path
+    covers uvicorn --root-path. YCLIENTS_EMULATOR_ROOT_PATH is the fallback
+    when the page is always published under one prefix.
+    """
+
+    header = request.headers.get("x-forwarded-prefix")
+    if header is not None and header.strip():
+        return _normalize_prefix(header)
+    scoped = request.scope.get("root_path") or ""
+    if str(scoped).strip():
+        return _normalize_prefix(str(scoped))
+    return _normalize_prefix(fallback)
+
+
+def _page(conn, company_id: int | None, date: str | None, seed_day: str, prefix: str = "") -> str:
+    feed = _feed(conn, company_id, date, seed_day, prefix)
     companies = "".join(
-        f"<a href=\"/?company_id={item['id']}&date={feed['date']}\">{_esc(item['title'])}</a>"
+        f"<a href=\"{prefix}/?company_id={item['id']}&date={feed['date']}\">{_esc(item['title'])}</a>"
         for item in feed["companies"]
     )
+    script_prefix = json.dumps(prefix)
     return f"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -1348,7 +1399,7 @@ form.inline {{ display: inline; }}
 <nav>{companies}</nav>
 </header>
 <main>
-<form method="get">
+<form method="get" action="{prefix}/">
 <input type="hidden" name="company_id" value="{feed['company_id']}">
 <label>Дата <input type="date" name="date" value="{feed['date']}"></label>
 <button>Показать</button>
@@ -1358,7 +1409,7 @@ form.inline {{ display: inline; }}
 </main>
 <script>
 async function tick() {{
-  const url = new URL('/journal/feed', location.origin);
+  const url = new URL({script_prefix} + '/journal/feed', location.origin);
   url.search = location.search;
   const response = await fetch(url);
   const body = await response.json();
@@ -1371,7 +1422,7 @@ setInterval(tick, 1000);
 </html>"""
 
 
-def _feed(conn, company_id: int | None, date: str | None, seed_day: str) -> dict:
+def _feed(conn, company_id: int | None, date: str | None, seed_day: str, prefix: str = "") -> dict:
     companies = [dict(row) for row in conn.execute("SELECT id, title FROM companies ORDER BY id").fetchall()]
     chosen = company_id or (companies[0]["id"] if companies else 0)
     day = date or seed_day
@@ -1415,7 +1466,7 @@ def _feed(conn, company_id: int | None, date: str | None, seed_day: str) -> dict
             else:
                 bits.append(
                     f"<div>{label} "
-                    f"<form class=\"inline\" method=\"post\" action=\"/journal/cancel/{chosen}/{record['id']}?date={day}\">"
+                    f"<form class=\"inline\" method=\"post\" action=\"{prefix}/journal/cancel/{chosen}/{record['id']}?date={day}\">"
                     f"<button type=\"submit\">Отменить запись</button></form></div>"
                 )
         cells.append("<td>" + ("".join(bits) or "<span>нет записей</span>") + "</td>")

@@ -417,6 +417,40 @@ class EmulatorTest(unittest.TestCase):
             self.assertTrue(any(item["direction"] == "out" and item["body"]["resource"] == "record" for item in feed["log"]))
             self.assertTrue(any(item["direction"] == "in" and item["path"].startswith("/api/v1/records/") for item in feed["log"]))
 
+    def test_journal_links_follow_the_public_prefix(self):
+        headers = {"X-Forwarded-Prefix": "/yclients"}
+        with TestClient(self.app) as client:
+            page = client.get(f"/?company_id={CLINIC}&date=2026-12-05", headers=headers)
+            self.assertEqual(page.status_code, 200, page.text)
+            self.assertIn(f'href="/yclients/?company_id={CLINIC}&date=2026-12-05"', page.text)
+            self.assertIn('action="/yclients/"', page.text)
+            self.assertIn(f'action="/yclients/journal/cancel/{CLINIC}/', page.text)
+            self.assertIn('"/yclients" + \'/journal/feed\'', page.text)
+            self.assertNotIn("action=\"/journal/cancel/", page.text)
+            feed = client.get(f"/journal/feed?company_id={CLINIC}&date=2026-12-05", headers=headers)
+            self.assertIn(f'"/yclients/journal/cancel/{CLINIC}/', feed.text)
+            cancelled = client.post(
+                f"/journal/cancel/{CLINIC}/{RECORD_IDS['apt-clinic-freed']}?date=2026-12-05",
+                headers=headers,
+                follow_redirects=False,
+            )
+            self.assertEqual(cancelled.status_code, 303, cancelled.text)
+            self.assertEqual(
+                cancelled.headers["location"],
+                f"/yclients/?company_id={CLINIC}&date=2026-12-05",
+            )
+        mounted = create_emulator(
+            str(Path(self.tmp.name) / "prefixed.sqlite"),
+            now=NOW,
+            env={"YCLIENTS_EMULATOR_ROOT_PATH": "/yclients/"},
+            deliver=lambda url, payload: 200,
+        )
+        self.addCleanup(mounted.state.conn.close)
+        with TestClient(mounted) as client:
+            page = client.get("/")
+            self.assertIn('action="/yclients/"', page.text)
+            self.assertIn('"/yclients" + \'/journal/feed\'', page.text)
+
 
 class FlowTest(unittest.TestCase):
     def test_journal_cancel_webhook_and_api_rebook(self):

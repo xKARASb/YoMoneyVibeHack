@@ -77,6 +77,8 @@ python -m uvicorn ranshe.asgi:app --host 127.0.0.1 --port 8000
 
 Без этих переменных расписание остаётся в SQLite приложения, как в precheck. Для боевого YCLIENTS меняется только базовый адрес и токены: `YCLIENTS_BASE_URL=https://api.yclients.ru`. Партнёрский токен и пользовательский токен в репозиторий не кладутся. У эмулятора без переменных окружения локальные значения `emulator-partner`, `emulator-user` и логин `demo@ranshe.invalid`. Порт эмулятора — `YCLIENTS_EMULATOR_PORT` (по умолчанию 8001). Куда слать вебхук — `YCLIENTS_EMULATOR_WEBHOOK` (по умолчанию `http://127.0.0.1:8000/yclients/webhook`).
 
+Процесс эмулятора всегда слушает корень (`/` и `/api/v1/…`), поэтому `YCLIENTS_BASE_URL` не содержит префикс. Если nginx публикует журнал под `/yclients/`, он снимает этот префикс и передаёт `X-Forwarded-Prefix: /yclients`. Тот же префикс можно задать `YCLIENTS_EMULATOR_ROOT_PATH=/yclients`. Ссылки филиалов, форма даты, кнопка «Отменить запись», редирект и опрос `/journal/feed` тогда остаются под префиксом. Стенд описан в `deploy/README.md`.
+
 Проверка, включая контракт клиента и сквозной путь через эмулятор:
 
 ```bash
