@@ -1,10 +1,12 @@
 """Deposit payment through the YooKassa MCP server.
 
 The test shop does not support invoice tools. This client calls only
-create_payment and get_payment. The confirmation URL is not opened.
-The amount is checked on create_payment and again with get_payment
-before the link is returned. A later confirm reads get_payment and
-treats the payment as paid only when that read says succeeded.
+create_payment and get_payment. The tool schema has no receipt field, so
+this client never sends one. create_payment returns pending and a
+confirmation URL; that is not a captured payment. A later read uses
+get_payment. The visit moves only when that read says succeeded.
+The token is YOOKASSA_MCP_TOKEN. The shop is YOOKASSA_SHOP_ID.
+Neither value is written into the source.
 """
 
 import json
@@ -29,6 +31,7 @@ class Payment:
     payment_id: str | None
     status: str
     mcp_calls: tuple[str, ...]
+    shop_id: str | None = None
 
 
 def dry_run_link(business_id: str) -> str:
@@ -113,6 +116,7 @@ class YooKassaMcpPayments:
                 "Платёж не создан, сообщение не отправлено."
             )
         description = _description(service_name, price, rate)
+        # No receipt key: the published tool schema does not accept one.
         arguments: dict = {
             "amount": {"value": money_string(expected), "currency": "RUB"},
             "description": description,
@@ -150,14 +154,20 @@ class YooKassaMcpPayments:
                 f"Ссылка платежа {payment_id} при сверке не совпала. Сообщение не отправлено."
             )
         url = _https_confirmation_url(str(created["confirmation_url"]))
+        status = str(created.get("status") or "")
+        if status not in _LINK_STATUSES:
+            raise PrecheckError(
+                f"Платёж {payment_id} в статусе {status}. Ссылку отправляем только для pending. Слот не занят."
+            )
         return Payment(
             amount=expected,
             currency="RUB",
             url=url,
             mode=self.mode,
             payment_id=payment_id,
-            status=str(created.get("status") or ""),
+            status=status,
             mcp_calls=("create_payment", "get_payment"),
+            shop_id=_shop_id(fetched) or _shop_id(created),
         )
 
     def get_payment(self, payment_id: str) -> Payment:
@@ -167,19 +177,20 @@ class YooKassaMcpPayments:
         fetched = _unwrap(self._call("get_payment", {"id": payment_id}))
         if str(fetched.get("id")) != payment_id:
             raise PrecheckError(f"get_payment вернул другой платёж, не {payment_id}.")
-        amount = _amount(fetched)
+        amount, currency = _money(fetched)
         status = str(fetched.get("status") or "")
         if status not in _READ_STATUSES:
             raise PrecheckError(f"Неизвестный статус платежа: {status}.")
         url = str(fetched.get("confirmation_url") or "")
         return Payment(
             amount=amount,
-            currency="RUB",
+            currency=currency,
             url=url,
             mode=self.mode,
             payment_id=payment_id,
             status=status,
             mcp_calls=("get_payment",),
+            shop_id=_shop_id(fetched),
         )
 
     def _ensure_ready(self) -> None:
@@ -256,7 +267,8 @@ class YooKassaMcpPayments:
             return {}
         if result.status >= 400:
             detail = _redact(result.body.decode("utf-8", "replace"), self._token)
-            raise PrecheckError(f"MCP ЮKassa вернул HTTP {result.status}: {detail[:300]}")
+            summary = _error_summary(detail)
+            raise PrecheckError(f"MCP ЮKassa вернул HTTP {result.status}: {summary[:300]}")
         if not result.body:
             raise PrecheckError("Пустой ответ MCP ЮKassa.")
         content_type = _header(result.headers, "Content-Type") or ""
@@ -293,11 +305,11 @@ class YooKassaMcpPayments:
 
 
 def build_payments(env: Mapping[str, str]):
-    token = env.get("YOOKASSA_MCP_TOKEN", "").strip()
+    token = (env.get("YOOKASSA_MCP_TOKEN") or "").strip()
     if not token:
         return DryRunPayments()
     url = (env.get("YOOKASSA_MCP_URL") or "https://mcp.yookassa.ru").strip()
-    gateway = env.get("YOOKASSA_GATEWAY_ID", "").strip()
+    gateway = (env.get("YOOKASSA_GATEWAY_ID") or "").strip()
     return YooKassaMcpPayments(token=token, url=url, gateway_id=gateway)
 
 
@@ -312,8 +324,9 @@ def parse_mcp_body(body: bytes, content_type: str) -> dict:
     if not isinstance(message, dict):
         raise PrecheckError("MCP вернул не объект JSON.")
     if message.get("type") == "error" and "jsonrpc" not in message:
+        code = message.get("code") or "error"
         description = message.get("description") or "ошибка MCP"
-        raise PrecheckError(f"MCP: {description}")
+        raise PrecheckError(f"MCP: {code} / {description}")
     return message
 
 
@@ -376,16 +389,47 @@ def _json_object(text: str) -> dict:
     return value
 
 
-def _amount(payload: dict) -> Decimal:
+def _money(payload: dict) -> tuple[Decimal, str]:
     amount_raw = payload.get("amount") or {}
     try:
         value = Decimal(str(amount_raw["value"])).quantize(Decimal("0.01"))
         currency = str(amount_raw["currency"])
     except (KeyError, TypeError, ArithmeticError) as error:
         raise PrecheckError("Ответ MCP без суммы платежа.") from error
+    return value, currency
+
+
+def _amount(payload: dict) -> Decimal:
+    value, currency = _money(payload)
     if currency != "RUB":
         raise PrecheckError(f"Валюта платежа {currency}, ожидается RUB.")
     return value
+
+
+def _shop_id(payload: dict) -> str | None:
+    raw = payload.get("shop_id")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip()
+    recipient = payload.get("recipient")
+    if isinstance(recipient, dict) and recipient.get("account_id") is not None:
+        account = str(recipient["account_id"]).strip()
+        if account:
+            return account
+    return None
+
+
+def _error_summary(body: str) -> str:
+    try:
+        message = json.loads(body)
+    except json.JSONDecodeError:
+        return body
+    if not isinstance(message, dict):
+        return body
+    code = str(message.get("code") or "")
+    description = str(message.get("description") or message.get("message") or "")
+    if code or description:
+        return f"{code} / {description}".strip(" /")
+    return body
 
 
 def _currency(payload: dict) -> str:

@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS cases (
     appointment_id TEXT NOT NULL,
     status TEXT NOT NULL,
     winner_client_id TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    offer_expires_at TEXT
 );
 CREATE TABLE IF NOT EXISTS exclusions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +97,18 @@ CREATE TABLE IF NOT EXISTS payments (
     confirmation_url TEXT,
     status TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS refund_cases (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL UNIQUE,
+    business_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -108,6 +121,9 @@ def connect(path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(cases)")}
+    if "offer_expires_at" not in columns:
+        conn.execute("ALTER TABLE cases ADD COLUMN offer_expires_at TEXT")
     conn.commit()
 
 

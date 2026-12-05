@@ -1,5 +1,11 @@
-"""FastAPI app: synthetic YCLIENTS in SQLite, web chat, payment callback, case journal."""
+"""FastAPI app: synthetic YCLIENTS in SQLite, web chat, payment callback, case journal.
 
+A real payment link is pending until the client pays. The visit moves only
+after get_payment says succeeded. A dry-run confirm stays demo-paid and does
+not move the visit.
+"""
+
+import contextvars
 import html
 import os
 import uuid
@@ -17,9 +23,29 @@ from ranshe.errors import PrecheckError
 from ranshe.interpret import build_reader
 from ranshe.models import Person
 from ranshe.money import deposit_amount, money_string, rate_label
+from ranshe.rebook import (
+    REASON_EXPIRED,
+    REASON_MISMATCH,
+    REASON_MOVE,
+    REASON_TAKEN,
+    offer_deadline,
+    reconcile_action,
+    review_reason,
+    transfer_visit,
+)
 from ranshe.schedule import default_fixture_path, load_businesses
 from ranshe.story import LATER_THAN, invite_text
 from ranshe.yookassa import build_payments
+
+_CLOCK: contextvars.ContextVar = contextvars.ContextVar("ranshe_clock", default=None)
+_STATUS = {
+    "open": "открыто",
+    "won": "учебная оплата",
+    "rebooked": "перенесено",
+    "expired": "тишина",
+    "refund": "возврат",
+    "review": "разбор",
+}
 
 _PAGE = """<!DOCTYPE html>
 <html lang="ru">
@@ -53,6 +79,7 @@ def create_app(
     *,
     now: datetime | None = None,
     env: dict | None = None,
+    clock=None,
 ) -> FastAPI:
     fixture = Path(fixture_path or default_fixture_path())
     settings = env if env is not None else os.environ
@@ -64,6 +91,8 @@ def create_app(
     app.state.env = settings
     app.state.gateway = build_payments(settings)
     app.state.reader = build_reader(settings)
+    app.state.clock = clock or (lambda: datetime.now(MOSCOW))
+    app.state.shop_id = str(settings.get("YOOKASSA_SHOP_ID") or "").strip()
 
     @app.exception_handler(PrecheckError)
     async def precheck_error(_request: Request, exc: PrecheckError):
@@ -122,6 +151,16 @@ def create_app(
             return RedirectResponse(f"/admin/cases/{payload['case_id']}", status_code=303)
         return payload
 
+    @app.post("/cases/{case_id}/expire")
+    def expire_case(case_id: str):
+        with store.lock:
+            return _expire(store, app, case_id)
+
+    @app.post("/yclients/appointments/{appointment_id}/taken")
+    def take_slot(appointment_id: str):
+        with store.lock:
+            return _take_slot(store, app, appointment_id)
+
     @app.get("/cases/{case_id}")
     def case_json(case_id: str):
         with store.lock:
@@ -170,8 +209,34 @@ def _esc(value: str) -> str:
     return "<br>\n".join(html.escape(value).split("\n"))
 
 
+def _use_clock(app) -> None:
+    _CLOCK.set(app.state.clock)
+
+
+def _moment_now() -> datetime:
+    clock = _CLOCK.get()
+    if clock is None:
+        current = datetime.now(MOSCOW)
+    else:
+        current = clock() if callable(clock) else clock
+    if current.tzinfo is None:
+        raise PrecheckError("Часы без часового пояса.")
+    return current.astimezone(MOSCOW).replace(microsecond=0)
+
+
 def _now() -> str:
-    return moment_iso(datetime.now(MOSCOW))
+    return moment_iso(_moment_now())
+
+
+def _deadline_passed(case) -> bool:
+    raw = case["offer_expires_at"] if "offer_expires_at" in case.keys() else None
+    if not raw:
+        return False
+    return _moment_now() >= parse_local(raw)
+
+
+def _status_label(status: str) -> str:
+    return _STATUS.get(status, status)
 
 
 def _person_of(row) -> Person:
@@ -216,6 +281,7 @@ def _deliver(env, business_name: str, person: Person, channel: str, text: str, l
 
 
 def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> dict:
+    _use_clock(app)
     conn = store.conn
     appointment = conn.execute(
         "SELECT * FROM appointments WHERE id = ?", (appointment_id,)
@@ -287,10 +353,17 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     )
     conn.execute(
         """
-        INSERT INTO cases (id, business_id, appointment_id, status, winner_client_id, created_at)
-        VALUES (?, ?, ?, 'open', NULL, ?)
+        INSERT INTO cases (
+            id, business_id, appointment_id, status, winner_client_id, created_at, offer_expires_at
+        ) VALUES (?, ?, ?, 'open', NULL, ?, ?)
         """,
-        (case_id, business["id"], appointment_id, _now()),
+        (
+            case_id,
+            business["id"],
+            appointment_id,
+            _now(),
+            moment_iso(offer_deadline(_moment_now())),
+        ),
     )
     for name, reason in excluded:
         conn.execute(
@@ -357,6 +430,7 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
 
 
 def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> dict:
+    _use_clock(app)
     conn = store.conn
     dialogue = conn.execute("SELECT * FROM dialogues WHERE id = ?", (dialogue_id,)).fetchone()
     if dialogue is None:
@@ -404,6 +478,16 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     elif case["winner_client_id"] == person.id:
         reply = f"{person.name}, это время уже за вами."
         intent = "winner"
+    elif case["status"] == "review":
+        reply = _review_reply(person.name)
+        intent = "review"
+    elif appointment["status"] != "cancelled":
+        reply = _slot_gone_text(person.name, slot, later)
+        intent = "slot_gone"
+    elif _deadline_passed(case):
+        _mark_expired(conn, case)
+        reply = _silence_reply(person.name, slot, later)
+        intent = "expired"
     else:
         intent = app.state.reader.interpret(text)
         if intent == "decline":
@@ -440,11 +524,35 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
 
 def _agree(store, app, case, business, service, appointment, person, dialogue, slot) -> tuple[str | None, str | None, str]:
     conn = store.conn
+    if case["status"] == "review":
+        return None, None, _review_reply(person.name)
     existing = conn.execute("SELECT * FROM payments WHERE case_id = ?", (case["id"],)).fetchone()
     rate = decimal_of(business["deposit_rate"])
     price = decimal_of(service["price"])
     amount = deposit_amount(price, rate)
-    if existing and existing["status"] in {"creating", "pending", "demo-paid", "succeeded"}:
+    if existing and existing["status"] in {"refused", "failed"}:
+        _send_to_review(
+            conn,
+            app,
+            case,
+            person,
+            dialogue,
+            existing["id"],
+            review_reason("Повторный запрос ссылки не создаёт второй платёж."),
+        )
+        return None, None, _review_reply(person.name)
+    if existing and existing["status"] == "creating" and not existing["confirmation_url"]:
+        _send_to_review(
+            conn,
+            app,
+            case,
+            person,
+            dialogue,
+            existing["id"],
+            review_reason("Ответ создания платежа не получен. Второй платёж не создаю."),
+        )
+        return None, None, _review_reply(person.name)
+    if existing and existing["status"] in {"creating", "pending", "demo-paid", "succeeded", "refund-due"}:
         if existing["client_id"] == person.id and existing["confirmation_url"]:
             return existing["id"], existing["confirmation_url"], _pay_reply(
                 person.name, slot, rate, amount, existing["confirmation_url"]
@@ -480,14 +588,35 @@ def _agree(store, app, case, business, service, appointment, person, dialogue, s
             rate=rate,
             amount=amount,
         )
+    except PrecheckError as error:
+        _send_to_review(conn, app, case, person, dialogue, local_id, _public_failure(app, error))
+        return None, None, _review_reply(person.name)
     except Exception:
-        conn.execute("UPDATE payments SET status = 'failed' WHERE id = ?", (local_id,))
+        conn.execute(
+            "UPDATE payments SET status = 'refused', confirmation_url = NULL WHERE id = ?",
+            (local_id,),
+        )
+        conn.execute(
+            """
+            UPDATE cases SET status = 'review'
+            WHERE id = ? AND status = 'open' AND winner_client_id IS NULL
+            """,
+            (case["id"],),
+        )
         conn.commit()
         raise
-    if created.amount != amount:
-        conn.execute("UPDATE payments SET status = 'failed' WHERE id = ?", (local_id,))
-        conn.commit()
-        raise PrecheckError("Сумма платежа не совпала с авансом бизнеса. Ссылка не отправляется.")
+    link_ok = created.mode == "dry-run" or created.status in {"pending", "waiting_for_capture"}
+    if created.amount != amount or not link_ok:
+        _send_to_review(
+            conn,
+            app,
+            case,
+            person,
+            dialogue,
+            local_id,
+            review_reason("Платёж не в статусе pending или сумма не совпала. Слот не занят."),
+        )
+        return None, None, _review_reply(person.name)
     conn.execute(
         """
         UPDATE payments
@@ -534,17 +663,27 @@ def _outbound(store, app, dialogue, business_name, person, text):
 
 
 def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
+    _use_clock(app)
     conn = store.conn
     payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
     if payment is None:
         raise HTTPException(404, "Платёж не найден.")
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (payment["case_id"],)).fetchone()
-    if case["winner_client_id"] == payment["client_id"]:
+    if payment["status"] == "demo-paid" and case["winner_client_id"] == payment["client_id"]:
         return _case_payload(store, app, case["id"])
-    if case["winner_client_id"]:
-        raise HTTPException(409, "Время уже занято другим клиентом.")
-    if payment["status"] not in {"pending", "demo-paid", "succeeded"}:
-        raise HTTPException(409, "Платёж ещё нельзя подтвердить.")
+    if (
+        payment["status"] == "succeeded"
+        and case["status"] == "rebooked"
+        and case["winner_client_id"] == payment["client_id"]
+    ):
+        return _case_payload(store, app, case["id"])
+    existing_refund = conn.execute(
+        "SELECT id FROM refund_cases WHERE payment_id = ?", (payment_id,)
+    ).fetchone()
+    if existing_refund:
+        return _case_payload(store, app, case["id"])
+    if payment["status"] == "void":
+        return _case_payload(store, app, case["id"])
     business = conn.execute("SELECT * FROM businesses WHERE id = ?", (case["business_id"],)).fetchone()
     appointment = conn.execute(
         "SELECT * FROM appointments WHERE id = ?", (case["appointment_id"],)
@@ -554,28 +693,132 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
         (business["id"], payment["client_id"]),
     ).fetchone()
     person = _person_of(client)
-    expected = decimal_of(payment["amount"])
+    service = conn.execute(
+        "SELECT * FROM services WHERE business_id = ? AND id = ?",
+        (business["id"], appointment["service_id"]),
+    ).fetchone()
     if payment["mode"] == "dry-run":
-        paid_status = "demo-paid"
-        note = "Учебный прогон: оплату засчитали первой, денег через ЮKassa не списывали."
-    else:
-        remote = app.state.gateway.get_payment(payment["external_id"] or "")
-        if remote.amount != expected:
-            raise PrecheckError("Сумма при сверке не совпала с авансом. Слот не занят.")
-        if remote.status != "succeeded":
-            raise HTTPException(409, "ЮKassa ещё не подтвердила оплату. Слот не занят.")
-        paid_status = "succeeded"
-        note = "Оплата сверена через get_payment."
-    conn.execute("UPDATE payments SET status = ? WHERE id = ?", (paid_status, payment_id))
+        return _confirm_demo(store, app, payment, case, business, appointment, person)
+    if payment["status"] not in {"pending", "succeeded"}:
+        raise HTTPException(409, "Платёж ещё нельзя сверять. Слот не занят.")
+    remote = app.state.gateway.get_payment(payment["external_id"] or "")
+    deposit = deposit_amount(decimal_of(service["price"]), decimal_of(business["deposit_rate"]))
+    action = reconcile_action(
+        status=remote.status,
+        amount=remote.amount,
+        currency=remote.currency,
+        deposit=deposit,
+        stored=decimal_of(payment["amount"]),
+        remote_shop=remote.shop_id,
+        expected_shop=app.state.shop_id,
+        remote_url=remote.url or "",
+        stored_url=payment["confirmation_url"] or "",
+    )
+    if remote.payment_id and payment["external_id"] and remote.payment_id != payment["external_id"]:
+        action = "refund" if remote.status == "succeeded" else "reject"
+    if action == "wait":
+        return _case_payload(store, app, case["id"])
+    if action == "reject":
+        if remote.status == "canceled":
+            conn.execute("UPDATE payments SET status = 'canceled' WHERE id = ?", (payment_id,))
+            conn.commit()
+        raise HTTPException(409, "Оплата не подтверждена. Слот не занят.")
+    reason = REASON_MISMATCH if action == "refund" else _why_not_move(conn, case, appointment, person.id)
+    if reason:
+        _finish_refund(store, app, case, business, payment, person, reason)
+        return _case_payload(store, app, case["id"])
+    visit = _booked_visit(conn, business["id"], person.id)
+    if visit is None or not transfer_visit(
+        conn, freed_id=appointment["id"], visit_id=visit["id"], client_id=person.id
+    ):
+        _finish_refund(store, app, case, business, payment, person, REASON_MOVE)
+        return _case_payload(store, app, case["id"])
+    try:
+        conn.execute("UPDATE payments SET status = 'succeeded' WHERE id = ?", (payment_id,))
+        conn.execute(
+            "UPDATE cases SET status = 'rebooked', winner_client_id = ? WHERE id = ?",
+            (person.id, case["id"]),
+        )
+        slot = parse_local(appointment["starts_at"])
+        dialogue = _dialogue_for(conn, case["id"], person.id)
+        reply = (
+            f"{person.name}, оплата сверена. Запись перенесена на {format_moment(slot)}. "
+            "Прежнее время снято."
+        )
+        mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
+        _message(conn, dialogue["id"], "agent", reply)
+        _event(
+            conn,
+            case["id"],
+            "rebook",
+            delivered,
+            client_id=person.id,
+            client_name=person.name,
+            channel=dialogue["channel"],
+            mode="succeeded",
+        )
+        _tell_others_gone(store, app, case, business, person.id, slot)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return _case_payload(store, app, case["id"])
+
+
+def _confirm_demo(store, app, payment, case, business, appointment, person) -> dict:
+    """Count a dry-run as a demo win. Never mark it succeeded and never move the visit."""
+    conn = store.conn
+    if payment["status"] not in {"pending", "demo-paid"}:
+        raise HTTPException(409, "Платёж ещё нельзя подтвердить.")
+    if case["winner_client_id"] and case["winner_client_id"] != person.id:
+        raise HTTPException(409, "Время уже занято другим клиентом.")
+    slot = parse_local(appointment["starts_at"])
+    blocked = (
+        _deadline_passed(case)
+        or case["status"] in {"expired", "review", "refund"}
+        or appointment["status"] != "cancelled"
+    )
+    if blocked:
+        conn.execute(
+            "UPDATE payments SET status = 'void' WHERE id = ? AND status = 'pending'",
+            (payment["id"],),
+        )
+        dialogue = _dialogue_for(conn, case["id"], person.id)
+        if _deadline_passed(case) or case["status"] == "expired":
+            _mark_expired(conn, case)
+            visit = _booked_visit(conn, business["id"], person.id)
+            later = parse_local(visit["starts_at"]) if visit else None
+            reply = _silence_reply(person.name, slot, later)
+            kind = "silence"
+        else:
+            visit = _booked_visit(conn, business["id"], person.id)
+            later = parse_local(visit["starts_at"]) if visit else None
+            reply = (
+                f"{_slot_gone_text(person.name, slot, later)} "
+                "Учебную оплату не засчитываю, деньги не списывались."
+            )
+            kind = "slot_taken"
+        mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
+        _message(conn, dialogue["id"], "agent", reply)
+        _event(
+            conn,
+            case["id"],
+            kind,
+            delivered,
+            client_id=person.id,
+            client_name=person.name,
+            channel=dialogue["channel"],
+            mode="dry-run",
+        )
+        conn.commit()
+        return _case_payload(store, app, case["id"])
+    conn.execute("UPDATE payments SET status = 'demo-paid' WHERE id = ?", (payment["id"],))
     conn.execute(
         "UPDATE cases SET status = 'won', winner_client_id = ? WHERE id = ?",
         (person.id, case["id"]),
     )
-    slot = parse_local(appointment["starts_at"])
-    dialogue = conn.execute(
-        "SELECT * FROM dialogues WHERE case_id = ? AND client_id = ?",
-        (case["id"], person.id),
-    ).fetchone()
+    dialogue = _dialogue_for(conn, case["id"], person.id)
+    note = "Учебный прогон: оплату засчитали первой, денег через ЮKassa не списывали."
     reply = f"{note} {person.name}, время {format_moment(slot)} в этом сценарии за вами."
     mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
     _message(conn, dialogue["id"], "agent", reply)
@@ -587,11 +830,114 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
         client_id=person.id,
         client_name=person.name,
         channel=dialogue["channel"],
-        mode=paid_status,
+        mode="demo-paid",
     )
+    _tell_others_gone(store, app, case, business, person.id, slot)
+    conn.commit()
+    return _case_payload(store, app, case["id"])
+
+
+def _why_not_move(conn, case, appointment, client_id: str) -> str | None:
+    if case["winner_client_id"] and case["winner_client_id"] != client_id:
+        return REASON_TAKEN
+    if case["status"] == "expired" or _deadline_passed(case):
+        return REASON_EXPIRED
+    if appointment["status"] != "cancelled":
+        return REASON_TAKEN
+    visit = _booked_visit(conn, appointment["business_id"], client_id)
+    if visit is None:
+        return REASON_MOVE
+    return None
+
+
+def _finish_refund(store, app, case, business, payment, person, reason: str) -> None:
+    conn = store.conn
+    _open_refund(conn, case, payment, person, reason)
+    dialogue = _dialogue_for(conn, case["id"], person.id)
+    reply = (
+        f"{person.name}, оплату увидели, но перенос не записан. "
+        "Прежняя запись остаётся. Случай возврата открыт для администратора."
+    )
+    mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
+    _message(conn, dialogue["id"], "agent", reply)
+    _event(
+        conn,
+        case["id"],
+        "agent",
+        delivered,
+        client_id=person.id,
+        client_name=person.name,
+        channel=dialogue["channel"],
+        mode=mode,
+    )
+    conn.commit()
+
+
+def _open_refund(conn, case, payment, person, reason: str) -> str:
+    found = conn.execute(
+        "SELECT id FROM refund_cases WHERE payment_id = ?", (payment["id"],)
+    ).fetchone()
+    if found:
+        return found["id"]
+    refund_id = "refund-" + uuid.uuid4().hex[:12]
+    conn.execute(
+        """
+        INSERT INTO refund_cases (
+            id, case_id, payment_id, business_id, client_id, amount, currency, reason, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+        """,
+        (
+            refund_id,
+            case["id"],
+            payment["id"],
+            case["business_id"],
+            person.id,
+            payment["amount"],
+            payment["currency"],
+            reason,
+            _now(),
+        ),
+    )
+    conn.execute("UPDATE payments SET status = 'refund-due' WHERE id = ?", (payment["id"],))
+    conn.execute(
+        "UPDATE cases SET status = 'refund' WHERE id = ? AND status IN ('open', 'expired')",
+        (case["id"],),
+    )
+    _event(
+        conn,
+        case["id"],
+        "refund",
+        reason,
+        client_id=person.id,
+        client_name=person.name,
+        mode="refund-due",
+    )
+    return refund_id
+
+
+def _booked_visit(conn, business_id: str, client_id: str):
+    return conn.execute(
+        """
+        SELECT * FROM appointments
+        WHERE business_id = ? AND client_id = ? AND status = 'booked' AND role = 'visit'
+        ORDER BY starts_at LIMIT 1
+        """,
+        (business_id, client_id),
+    ).fetchone()
+
+
+def _dialogue_for(conn, case_id: str, client_id: str):
+    return conn.execute(
+        "SELECT * FROM dialogues WHERE case_id = ? AND client_id = ?",
+        (case_id, client_id),
+    ).fetchone()
+
+
+def _tell_others_gone(store, app, case, business, winner_id: str, slot: datetime) -> None:
+    conn = store.conn
     others = conn.execute(
         "SELECT * FROM dialogues WHERE case_id = ? AND client_id != ? ORDER BY position",
-        (case["id"], person.id),
+        (case["id"], winner_id),
     ).fetchall()
     for other in others:
         other_client = conn.execute(
@@ -621,8 +967,159 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
             channel=other["channel"],
             mode=gone_mode,
         )
+
+
+def _mark_expired(conn, case) -> bool:
+    if case["status"] != "open" or not _deadline_passed(case):
+        return False
+    conn.execute(
+        "UPDATE cases SET status = 'expired' WHERE id = ? AND status = 'open'",
+        (case["id"],),
+    )
+    conn.execute(
+        """
+        UPDATE payments SET status = 'void'
+        WHERE case_id = ? AND mode = 'dry-run' AND status = 'pending'
+        """,
+        (case["id"],),
+    )
+    _event(conn, case["id"], "silence", "Срок предложения вышел. Ответа не было, слот не занят.")
+    return True
+
+
+def _expire(store: Store, app: FastAPI, case_id: str) -> dict:
+    _use_clock(app)
+    conn = store.conn
+    case = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+    if case is None:
+        raise HTTPException(404, "Дело не найдено.")
+    if case["status"] in {"expired", "won", "rebooked", "review", "refund"}:
+        return _case_payload(store, app, case_id)
+    if not _deadline_passed(case):
+        raise HTTPException(409, "Срок предложения ещё не вышел.")
+    business = conn.execute("SELECT * FROM businesses WHERE id = ?", (case["business_id"],)).fetchone()
+    _mark_expired(conn, case)
+    appointment = conn.execute(
+        "SELECT * FROM appointments WHERE id = ?", (case["appointment_id"],)
+    ).fetchone()
+    slot = parse_local(appointment["starts_at"])
+    dialogues = conn.execute(
+        "SELECT * FROM dialogues WHERE case_id = ? ORDER BY position", (case_id,)
+    ).fetchall()
+    for dialogue in dialogues:
+        client = conn.execute(
+            "SELECT * FROM clients WHERE business_id = ? AND id = ?",
+            (business["id"], dialogue["client_id"]),
+        ).fetchone()
+        person = _person_of(client)
+        visit = _booked_visit(conn, business["id"], person.id)
+        later = parse_local(visit["starts_at"]) if visit else None
+        reply = _silence_reply(person.name, slot, later)
+        mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
+        _message(conn, dialogue["id"], "agent", reply)
+        _event(
+            conn,
+            case_id,
+            "agent",
+            delivered,
+            client_id=person.id,
+            client_name=person.name,
+            channel=dialogue["channel"],
+            mode=mode,
+        )
     conn.commit()
-    return _case_payload(store, app, case["id"])
+    return _case_payload(store, app, case_id)
+
+
+def _take_slot(store: Store, app: FastAPI, appointment_id: str) -> dict:
+    _use_clock(app)
+    conn = store.conn
+    appointment = conn.execute(
+        "SELECT * FROM appointments WHERE id = ?", (appointment_id,)
+    ).fetchone()
+    if appointment is None:
+        raise HTTPException(404, "Запись не найдена.")
+    if appointment["role"] != "freed":
+        raise HTTPException(400, "Снаружи можно занять только освобождённый слот.")
+    if appointment["status"] == "taken":
+        return {"appointment_id": appointment_id, "status": "taken"}
+    if appointment["status"] != "cancelled":
+        raise HTTPException(409, "Слот нельзя занять снаружи в этом состоянии.")
+    updated = conn.execute(
+        "UPDATE appointments SET status = 'taken' WHERE id = ? AND status = 'cancelled'",
+        (appointment_id,),
+    )
+    if updated.rowcount == 1:
+        case = conn.execute(
+            "SELECT id FROM cases WHERE appointment_id = ?", (appointment_id,)
+        ).fetchone()
+        if case:
+            _event(
+                conn,
+                case["id"],
+                "slot_taken",
+                "Слот занят вне «Раньше».",
+                channel="yclients",
+                mode="synthetic",
+            )
+    conn.commit()
+    return {"appointment_id": appointment_id, "status": "taken"}
+
+
+def _send_to_review(conn, app, case, person, dialogue, payment_id: str, reason: str) -> None:
+    conn.execute(
+        """
+        UPDATE payments
+        SET status = 'refused', confirmation_url = NULL
+        WHERE id = ? AND status IN ('creating', 'failed', 'pending', 'refused')
+        """,
+        (payment_id,),
+    )
+    conn.execute(
+        """
+        UPDATE cases SET status = 'review'
+        WHERE id = ? AND status = 'open' AND winner_client_id IS NULL
+        """,
+        (case["id"],),
+    )
+    _event(
+        conn,
+        case["id"],
+        "review",
+        reason,
+        client_id=person.id,
+        client_name=person.name,
+        channel=dialogue["channel"] if dialogue else None,
+        mode="refused",
+    )
+    conn.commit()
+
+
+def _public_failure(app, error: BaseException) -> str:
+    text = str(error)
+    secret = str(app.state.env.get("YOOKASSA_MCP_TOKEN") or "")
+    if secret and secret in text:
+        text = text.replace(secret, "[redacted]")
+    return review_reason(text)
+
+
+def _review_reply(name: str) -> str:
+    return (
+        f"{name}, сейчас не могу выдать ссылку на оплату. "
+        "Дело у администратора, это время не переношу. Ваша прежняя запись остаётся."
+    )
+
+
+def _silence_reply(name: str, slot: datetime, later: datetime | None) -> str:
+    if later:
+        return (
+            f"{name}, мы не дождались ответа. Время {format_moment(slot)} больше не держим. "
+            f"Ваша запись на {format_moment(later)} остаётся."
+        )
+    return (
+        f"{name}, мы не дождались ответа. Время {format_moment(slot)} больше не держим. "
+        "Ваша запись остаётся."
+    )
 
 
 def _slot_gone_text(name: str, slot: datetime, later: datetime | None) -> str:
@@ -707,6 +1204,20 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
         "paid": payment["status"] if payment else None,
         "link": payment["confirmation_url"] if payment else None,
         "payment_id": payment["id"] if payment else None,
+        "refunds": [
+            {
+                "id": row["id"],
+                "payment_id": row["payment_id"],
+                "amount": row["amount"],
+                "currency": row["currency"],
+                "reason": row["reason"],
+                "status": row["status"],
+            }
+            for row in conn.execute(
+                "SELECT * FROM refund_cases WHERE case_id = ? ORDER BY created_at",
+                (case_id,),
+            ).fetchall()
+        ],
         "told_slot_gone": told,
         "events": [
             {
@@ -755,7 +1266,7 @@ def _admin_html(store: Store) -> str:
             "<tr>"
             f"<td><a href=\"/admin/cases/{html.escape(case['id'])}\">{html.escape(case['id'])}</a></td>"
             f"<td>{html.escape(case['business_name'])}</td>"
-            f"<td>{html.escape(case['status'])}</td>"
+            f"<td>{html.escape(_status_label(case['status']))}</td>"
             f"<td>{html.escape(winner)}</td>"
             "</tr>"
         )
@@ -787,8 +1298,51 @@ def _admin_html(store: Store) -> str:
         "<table><tr><th>Дело</th><th>Бизнес</th><th>Статус</th><th>Кто оплатил</th></tr>"
         + ("".join(rows) or "<tr><td colspan=\"4\">Пока пусто</td></tr>")
         + "</table>"
+        + _refund_section(conn)
     )
     return _page("Журнал дел", body)
+
+
+def _refund_section(conn) -> str:
+    rows = conn.execute(
+        """
+        SELECT r.payment_id, r.amount, r.currency, r.reason, r.status,
+               b.name AS business_name, c.name AS client_name
+        FROM refund_cases r
+        JOIN businesses b ON b.id = r.business_id
+        JOIN clients c ON c.business_id = r.business_id AND c.id = r.client_id
+        ORDER BY r.created_at
+        """
+    ).fetchall()
+    body = [
+        "<h2>Случаи возврата</h2>",
+        "<p class=\"note\">Возврат делает администратор в кабинете или по API. "
+        "Через MCP возврат не создаётся.</p>",
+    ]
+    if not rows:
+        body.append("<p>Пока нет</p>")
+        return "".join(body)
+    body.append("<table><tr><th>Платёж</th><th>Клиент</th><th>Сумма</th><th>Причина</th></tr>")
+    for row in rows:
+        body.append(
+            "<tr>"
+            f"<td>{html.escape(row['payment_id'])}</td>"
+            f"<td>{html.escape(row['client_name'])}</td>"
+            f"<td>{html.escape(row['amount'])} {html.escape(row['currency'])}</td>"
+            f"<td>{html.escape(row['reason'])}</td>"
+            "</tr>"
+        )
+    body.append("</table>")
+    return "".join(body)
+
+
+def _refund_lines(refunds: list) -> str:
+    if not refunds:
+        return ""
+    items = "".join(
+        f"<li>{html.escape(item['payment_id'])}: {html.escape(item['reason'])}</li>" for item in refunds
+    )
+    return "<h2>Случай возврата</h2><ul>" + items + "</ul>"
 
 
 def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
@@ -818,13 +1372,19 @@ def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
     body = (
         f"<p><a href=\"/admin\">Журнал</a></p>"
         f"<h1>{html.escape(payload['business_name'])}</h1>"
-        f"<p>Дело {html.escape(payload['case_id'])}. Статус: {html.escape(payload['status'])}.</p>"
+        f"<p>Дело {html.escape(payload['case_id'])}. Статус: {html.escape(_status_label(payload['status']))}.</p>"
         f"<p>Услуга: {html.escape(payload['service'])}, {html.escape(payload['service_price'])}. "
         f"Аванс {html.escape(payload['deposit_rate'])}: {html.escape(payload['amount'])}.</p>"
         f"<p>Слот: {html.escape(payload['slot'])}.</p>"
         f"<p>Оплатил: {html.escape(payload['winner'] or '—')}. "
         f"Статус оплаты: {html.escape(payload['paid'] or '—')}.</p>"
-        f"<p>Ссылка на оплату: {html.escape(link)}</p>"
+        + (
+            "<p>Оплата ещё не прошла. Слот не занят.</p>"
+            if payload["paid"] == "pending"
+            else ""
+        )
+        + _refund_lines(payload["refunds"])
+        + f"<p>Ссылка на оплату: {html.escape(link)}</p>"
         f"<p>Не вошли в пул: {excluded}.</p>"
         "<h2>Диалоги</h2><ul>"
         + "".join(chats)
@@ -865,11 +1425,18 @@ def _chat_html(store: Store, dialogue_id: str) -> str:
         )
     confirm = ""
     if payment and payment["status"] == "pending" and not case["winner_client_id"]:
-        confirm = (
-            f"<form method=\"post\" action=\"/payments/{html.escape(payment['id'])}/confirm\">"
-            "<button type=\"submit\">Подтвердить учебную оплату</button></form>"
-            "<p class=\"note\">Кнопка только для учебного прогона. Страницу оплаты не открываем.</p>"
-        )
+        if payment["mode"] == "dry-run":
+            confirm = (
+                f"<form method=\"post\" action=\"/payments/{html.escape(payment['id'])}/confirm\">"
+                "<button type=\"submit\">Подтвердить учебную оплату</button></form>"
+                "<p class=\"note\">Кнопка только для учебного прогона. Страницу оплаты не открываем.</p>"
+            )
+        else:
+            confirm = (
+                f"<form method=\"post\" action=\"/payments/{html.escape(payment['id'])}/confirm\">"
+                "<button type=\"submit\">Проверить оплату</button></form>"
+                "<p class=\"note\">Пока оплата не прошла, слот не занимаем.</p>"
+            )
     channel_note = (
         "Этот разговор идёт в веб-чате: в SMS или письме была ссылка сюда."
         if dialogue["channel"] != "telegram"

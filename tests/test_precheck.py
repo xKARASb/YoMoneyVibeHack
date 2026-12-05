@@ -329,6 +329,7 @@ class StoryTest(unittest.TestCase):
         self.assertEqual(arguments["amount"], {"value": "340.00", "currency": "RUB"})
         self.assertNotIn("cart", arguments)
         self.assertNotIn("expires_at", arguments)
+        self.assertNotIn("receipt", arguments)
         self.assertEqual(calls[0][1]["Authorization"], "Bearer secret-token")
         read = gateway.get_payment("pay-test-1")
         self.assertEqual(read.status, "pending")
