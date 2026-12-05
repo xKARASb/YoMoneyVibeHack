@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS events (
     channel TEXT,
     mode TEXT,
     reply_intent TEXT,
+    reply_source TEXT,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -126,6 +127,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     if "offer_expires_at" not in case_columns:
         conn.execute("ALTER TABLE cases ADD COLUMN offer_expires_at TEXT")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+    if "reply_source" not in columns:
+        conn.execute("ALTER TABLE events ADD COLUMN reply_source TEXT")
     if "reply_intent" not in columns:
         conn.execute("ALTER TABLE events ADD COLUMN reply_intent TEXT")
         # Existing runs recorded the actual decline acknowledgement in the agent event.

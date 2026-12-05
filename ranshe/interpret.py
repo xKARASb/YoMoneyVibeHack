@@ -26,9 +26,13 @@ class ReplyReader:
         self.name = "language-model" if completer is not None else "deterministic"
 
     def interpret(self, text: str) -> str:
+        action, _ = self.interpret_with_source(text)
+        return action
+
+    def interpret_with_source(self, text: str) -> tuple[str, str]:
         quick = keyword_interpret(text)
         if quick != "unclear" or self.completer is None:
-            return quick
+            return quick, "local"
         raw = self.completer.complete(
             "Разбери ответ клиента о переносе записи. "
             "Верни только JSON {\"action\": \"decline\" | \"agree\" | \"unclear\"}.",
@@ -38,10 +42,10 @@ class ReplyReader:
             data = json.loads(raw.strip().strip("`"))
             action = data["action"]
         except (json.JSONDecodeError, KeyError, TypeError):
-            return "unclear"
+            action = "unclear"
         if action not in ("decline", "agree", "unclear"):
-            return "unclear"
-        return action
+            action = "unclear"
+        return action, self.completer.model_name
 
 
 def build_reader(env) -> ReplyReader:

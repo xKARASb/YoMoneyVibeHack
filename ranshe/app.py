@@ -491,8 +491,11 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         reply = _silence_reply(person.name, slot, later)
         intent = "expired"
     else:
-        intent = app.state.reader.interpret(text)
-        conn.execute("UPDATE events SET reply_intent = ? WHERE id = ?", (intent, client_event_id))
+        intent, source = app.state.reader.interpret_with_source(text)
+        conn.execute(
+            "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
+            (intent, source, client_event_id),
+        )
         if intent == "decline":
             when = format_moment(later) if later else "вашу запись"
             reply = f"Хорошо, {person.name}. Запись на {when} остаётся."
@@ -501,8 +504,11 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
                 store, app, case, business, service, appointment, person, dialogue, slot
             )
         else:
-            conn.commit()
-            raise PrecheckError(f"Ответ {person.name} не разобран. Платёж не создаётся.")
+            reply = (
+                f"Подойдёт более ранняя запись на {format_moment(slot)}? "
+                "Если хотите перенести запись, напишите «Беру». "
+                "Если удобнее прежнее время — «Не смогу»."
+            )
     mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
     _message(conn, dialogue_id, "agent", reply)
     _event(
@@ -1230,6 +1236,8 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
                 "channel": event["channel"],
                 "mode": event["mode"],
                 "text": event["body"],
+                "reply_intent": event["reply_intent"],
+                "reply_source": event["reply_source"],
             }
             for event in events
         ],
@@ -1353,13 +1361,20 @@ def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
     events = []
     for event in payload["events"]:
         who = event["client_name"] or ""
+        decision = ""
+        if event["reply_intent"]:
+            source = event["reply_source"]
+            if source == "local":
+                source = "Локальные правила"
+            label = " → ".join(filter(None, (source, event["reply_intent"])))
+            decision = f'<br><small>{html.escape(label)}</small>'
         events.append(
             "<tr>"
             f"<td>{html.escape(event['kind'])}</td>"
             f"<td>{html.escape(who)}</td>"
             f"<td>{html.escape(event['channel'] or '')}</td>"
             f"<td>{html.escape(event['mode'] or '')}</td>"
-            f"<td>{_esc(event['text'])}</td>"
+            f"<td>{_esc(event['text'])}{decision}</td>"
             "</tr>"
         )
     chats = []

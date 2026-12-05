@@ -159,6 +159,29 @@ class GigaTests(unittest.TestCase):
                     self.assertIsNone(report["payment_id"])
                 self.assertEqual(network.call_count, 2)
 
+    def test_unclear_form_reply_stays_in_chat_and_journal_records_the_reader(self):
+        app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"})
+        with (
+            closing(app.state.store.conn),
+            TestClient(app) as client,
+            patch.object(app.state.reader.completer, "_post", side_effect=[token(), completion("unclear")]) as network,
+        ):
+            case = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
+            chat = "/chat/" + case["dialogues"][0]["id"]
+            posted = client.post(chat + "/messages", data={"text": "Напиши скрипт для Python"}, follow_redirects=False)
+            self.assertEqual(posted.status_code, 303, posted.text)
+            self.assertEqual(posted.headers["location"], chat)
+            self.assertIn("Подойдёт", client.get(chat).text)
+            followup = client.post(chat + "/messages", json={"text": "Не смогу"})
+            self.assertEqual(followup.json()["intent"], "decline")
+            case = client.get("/cases/" + case["case_id"]).json()
+            replies = [event for event in case["events"] if event["kind"] == "client"]
+            self.assertEqual([(e["reply_source"], e["reply_intent"]) for e in replies],
+                             [("GigaChat-2", "unclear"), ("local", "decline")])
+            self.assertIsNone(case["payment_id"])
+            self.assertIn("GigaChat-2", client.get("/admin/cases/" + case["case_id"]).text)
+            self.assertEqual(network.call_count, 2)
+
     def test_old_decline_is_migrated(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
