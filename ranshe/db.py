@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS events (
     client_name TEXT,
     channel TEXT,
     mode TEXT,
+    reply_intent TEXT,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -121,9 +122,23 @@ def connect(path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(cases)")}
-    if "offer_expires_at" not in columns:
+    case_columns = {row[1] for row in conn.execute("PRAGMA table_info(cases)")}
+    if "offer_expires_at" not in case_columns:
         conn.execute("ALTER TABLE cases ADD COLUMN offer_expires_at TEXT")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+    if "reply_intent" not in columns:
+        conn.execute("ALTER TABLE events ADD COLUMN reply_intent TEXT")
+        # Existing runs recorded the actual decline acknowledgement in the agent event.
+        conn.execute("""
+            UPDATE events AS msg SET reply_intent = 'decline'
+            WHERE msg.kind = 'client' AND (
+                SELECT substr(reply.body, 1, length('Хорошо, ' || msg.client_name || '. Запись на '))
+                FROM events AS reply
+                WHERE reply.case_id = msg.case_id AND reply.client_id = msg.client_id
+                  AND reply.id > msg.id AND reply.kind IN ('client', 'agent')
+                ORDER BY reply.id LIMIT 1
+            ) = 'Хорошо, ' || msg.client_name || '. Запись на '
+        """)
     conn.commit()
 
 

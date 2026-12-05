@@ -26,13 +26,14 @@ def _header_map(raw) -> dict[str, str]:
     return {key: value for key, value in raw.items()}
 
 
-def urllib_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> HttpResult:
+def urllib_post(url: str, headers: dict[str, str], body: bytes, timeout: float, *, opener=None) -> HttpResult:
     request_headers = {"User-Agent": "ranshe-precheck/0.1", **headers}
     request = Request(url, data=body, headers=request_headers, method="POST")
     try:
-        with urlopen(request, timeout=timeout) as response:
+        open_request = opener.open if opener is not None else urlopen
+        with open_request(request, timeout=timeout) as response:
             return HttpResult(response.status, _header_map(response.headers), response.read())
     except HTTPError as error:
         return HttpResult(error.code, _header_map(error.headers), error.read())
-    except URLError as error:
+    except (URLError, TimeoutError) as error:
         raise PrecheckError("Сеть недоступна при обращении к внешнему сервису.") from error

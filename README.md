@@ -50,3 +50,26 @@ python3 -m unittest discover -s tests
 Если задать `YOOKASSA_MCP_TOKEN`, сервис вызывает MCP `create_payment` и сверяет сумму через `get_payment`, прежде чем ссылка попадёт в диалог. Тестовый магазин не умеет счета, поэтому инструменты счетов не вызываются. Учебное подтверждение без живой оплаты не называет статус `succeeded`.
 
 `OPENAI_API_KEY` или `LLM_API_KEY` нужен только для неясной фразы клиента. «Не смогу» и «беру» разбираются без модели.
+
+## GigaChat для ответов клиентов
+
+Для быстрого разбора коротких реплик по умолчанию используется `GigaChat-2`. Добавьте **Authorization Key** серверной переменной `GIGACHAT_CREDENTIALS`. Сервис сам получит OAuth-токен и будет переиспользовать его до обновления. По умолчанию scope — `GIGACHAT_API_PERS`; для другого типа проекта укажите значение из кабинета в `GIGACHAT_SCOPE`. Имя модели меняется через `GIGACHAT_MODEL`. Если нужны сертификаты НУЦ, установите их по [инструкции Сбера](https://developers.sber.ru/docs/ru/gigachat/certificates) либо задайте путь к доверенному PEM-файлу через `GIGACHAT_CA_BUNDLE`. Проверка TLS включена.
+
+Быстрая проверка реального провайдера из корня проекта:
+
+```bash
+python3 -m ranshe.check_gigachat
+```
+
+Команда один раз попросит ключ скрытым вводом, если его нет в окружении. Она проверяет OAuth и отправляет одну синтетическую фразу модели. Ожидаемый результат — `decline`. Платежи, SQLite и каналы доставки не используются. Это отдельный процесс: для работы сервера ключ тоже нужно передать в его окружение. В Bash можно настроить и запустить обе команды в одной сессии:
+
+```bash
+read -rsp 'GigaChat Authorization Key: ' GIGACHAT_CREDENTIALS; echo
+export GIGACHAT_CREDENTIALS
+export LLM_PROVIDER=gigachat
+python3 -m ranshe.check_gigachat && python3 -m uvicorn ranshe.asgi:app --host 127.0.0.1 --port 8000
+```
+
+Без явного выбора провайдера ключ GigaChat имеет приоритет, затем используются настройки OpenAI, затем локальные правила. `LLM_PROVIDER=openai` и `LLM_PROVIDER=demo` позволяют выбрать режим явно. Даже при подключённом GigaChat однозначные фразы обрабатываются локально. Чтобы проверить именно вызов модели в веб-чате, отправьте «Сегодня у меня другие планы, пожалуйста, сохраните прежнюю дату». Журнал читает сохранённое решение из SQLite и не расходует токены на повторную классификацию.
+
+[Выбор модели](https://developers.sber.ru/docs/ru/gigachat/guides/selecting-a-model) · [OAuth](https://developers.sber.ru/docs/ru/gigachat/api/reference/rest/gigachat-api) · [Структурированный ответ](https://developers.sber.ru/docs/ru/gigachat/guides/structured-output)

@@ -248,6 +248,8 @@ class StoryTest(unittest.TestCase):
             "TELEGRAM_CHAT_ID",
             "OPENAI_API_KEY",
             "LLM_API_KEY",
+            "LLM_PROVIDER",
+            "GIGACHAT_CREDENTIALS",
         ):
             env.pop(key, None)
         env["PYTHONIOENCODING"] = "utf-8"

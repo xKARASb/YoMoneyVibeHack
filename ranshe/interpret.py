@@ -3,6 +3,8 @@
 import json
 import re
 
+from ranshe.errors import PrecheckError
+from ranshe.gigachat import GigaChatCompleter
 from ranshe.llm import OpenAICompatibleCompleter
 
 _DECLINE = ("не смогу", "не успею", "оставлю свою", "не буду", "в следующий раз")
@@ -18,7 +20,7 @@ def keyword_interpret(text: str) -> str:
 
 
 class ReplyReader:
-    def __init__(self, completer: OpenAICompatibleCompleter | None = None):
+    def __init__(self, completer: OpenAICompatibleCompleter | GigaChatCompleter | None = None):
         self.completer = completer
         self.name = "language-model" if completer is not None else "deterministic"
 
@@ -36,13 +38,26 @@ class ReplyReader:
             action = data["action"]
         except (json.JSONDecodeError, KeyError, TypeError):
             return "unclear"
-        if action not in {"decline", "agree", "unclear"}:
+        if action not in ("decline", "agree", "unclear"):
             return "unclear"
         return action
 
 
 def build_reader(env) -> ReplyReader:
+    provider = (env.get("LLM_PROVIDER") or "auto").strip().lower()
+    if provider not in {"auto", "gigachat", "openai", "demo"}:
+        raise PrecheckError("LLM_PROVIDER: auto, gigachat, openai или demo.")
+    if provider == "demo":
+        return ReplyReader()
+    credentials = (env.get("GIGACHAT_CREDENTIALS") or "").strip()
+    if provider == "gigachat" or (provider == "auto" and credentials):
+        return ReplyReader(GigaChatCompleter(
+            credentials, env.get("GIGACHAT_SCOPE") or "GIGACHAT_API_PERS",
+            env.get("GIGACHAT_MODEL") or "GigaChat-2", env.get("GIGACHAT_CA_BUNDLE"),
+        ))
     key = (env.get("LLM_API_KEY") or env.get("OPENAI_API_KEY") or "").strip()
+    if not key and provider == "openai":
+        raise PrecheckError("Для OpenAI нужен LLM_API_KEY или OPENAI_API_KEY.")
     if not key:
         return ReplyReader()
     base = (env.get("LLM_BASE_URL") or "https://api.openai.com/v1").strip()

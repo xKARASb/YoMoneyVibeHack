@@ -253,13 +253,13 @@ def _person_of(row) -> Person:
 
 
 def _event(conn, case_id: str, kind: str, body: str, *, client_id=None, client_name=None, channel=None, mode=None):
-    conn.execute(
+    return conn.execute(
         """
         INSERT INTO events (case_id, kind, client_id, client_name, channel, mode, body, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (case_id, kind, client_id, client_name, channel, mode, body, _now()),
-    )
+    ).lastrowid
 
 
 def _message(conn, dialogue_id: str, role: str, body: str) -> None:
@@ -460,7 +460,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         (business["id"], appointment["service_id"]),
     ).fetchone()
     _message(conn, dialogue_id, "client", text)
-    _event(
+    client_event_id = _event(
         conn,
         case["id"],
         "client",
@@ -492,6 +492,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         intent = "expired"
     else:
         intent = app.state.reader.interpret(text)
+        conn.execute("UPDATE events SET reply_intent = ? WHERE id = ?", (intent, client_event_id))
         if intent == "decline":
             when = format_moment(later) if later else "вашу запись"
             reply = f"Хорошо, {person.name}. Запись на {when} остаётся."
@@ -1171,7 +1172,7 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
         winner_name = winner["name"] if winner else None
     declined = []
     for event in events:
-        if event["kind"] == "client" and app.state.reader.interpret(event["body"]) == "decline":
+        if event["kind"] == "client" and event["reply_intent"] == "decline":
             declined.append(event["client_name"])
     told = [event["client_name"] for event in events if event["kind"] == "slot_gone"]
     return {
