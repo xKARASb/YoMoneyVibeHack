@@ -19,6 +19,7 @@ from ranshe.models import Person
 from ranshe.money import deposit_amount, money_string, rate_label
 from ranshe.schedule import default_fixture_path, load_businesses
 from ranshe.story import LATER_THAN, invite_text
+from ranshe.yclients_webhook import register_yclients_webhook
 from ranshe.yookassa import build_payments
 
 _PAGE = """<!DOCTYPE html>
@@ -139,6 +140,7 @@ def create_app(
             page = _admin_case_html(store, app, case_id)
         return HTMLResponse(page)
 
+    register_yclients_webhook(app, store)
     return app
 
 
