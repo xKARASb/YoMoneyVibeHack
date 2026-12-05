@@ -547,8 +547,9 @@ def _prepare_client_message(store: Store, app: FastAPI, dialogue_id: str, text: 
         intent, reply = "open", ""
 
     payment = conn.execute(
-        "SELECT client_id, status FROM payments WHERE case_id = ?", (case["id"],)
+        "SELECT id, client_id, status, mode FROM payments WHERE case_id = ?", (case["id"],)
     ).fetchone()
+    own_payment = payment if payment and payment["client_id"] == person.id else None
     if (intent == "open" and payment and payment["client_id"] != person.id
             and payment["status"] in {"creating", "pending", "demo-paid"}):
         intent = "payment_in_progress"
@@ -577,6 +578,7 @@ def _prepare_client_message(store: Store, app: FastAPI, dialogue_id: str, text: 
             "current_start": later.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M") if later else None,
             "now": format_moment(_moment_now()),
             "payment_available": payment is None or payment["client_id"] == person.id,
+            "can_check_payment": bool(own_payment and own_payment["mode"] != "dry-run"),
             "payment_status": payment["status"] if payment and payment["client_id"] == person.id else None,
             "offer_status": intent,
             "status_detail": reply or (
@@ -633,15 +635,56 @@ def _finish_client_message(store: Store, app: FastAPI, turn: _Turn) -> dict:
     if expired_during_reply:
         intent, reply = "expired", _silence_reply(person.name, slot, later)
     can_accept = intent == "open"
-    if can_accept:
+    checking = decision.action == "check_payment"
+    if can_accept or checking:
         intent = decision.action
     if decision.constraint:
         save_constraint(conn, turn.business["id"], person.id, decision.constraint, _moment_now())
     conn.execute(
         "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
-        (decision.action if can_accept else None, decision.source, turn.client_event_id),
+        (decision.action if can_accept or checking else None, decision.source, turn.client_event_id),
     )
-    if can_accept:
+    if checking:
+        payment = conn.execute(
+            "SELECT id, client_id, status, mode FROM payments WHERE case_id = ?",
+            (turn.case["id"],),
+        ).fetchone()
+        own_payment = payment if payment and payment["client_id"] == person.id else None
+        if own_payment is None:
+            reply = "В этом чате пока нет платежа для проверки."
+        elif own_payment["mode"] == "dry-run":
+            reply = "Это учебная оплата. Используйте кнопку подтверждения под чатом."
+        else:
+            payment_id = own_payment["id"]
+            try:
+                result = _confirm(store, app, payment_id)
+            except HTTPException as error:
+                reply = str(error.detail)
+            except PrecheckError:
+                reply = "Не удалось связаться с ЮKassa. Попросите меня проверить оплату ещё раз."
+            else:
+                last = conn.execute(
+                    "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 1",
+                    (turn.dialogue_id,),
+                ).fetchone()
+                if last is not None and last["role"] == "agent":
+                    # Reconciliation has already delivered and journaled the transfer or refund.
+                    return {
+                        "dialogue_id": turn.dialogue_id,
+                        "intent": intent,
+                        "reply": last["body"],
+                        "payment_id": payment_id,
+                        "confirmation_url": None,
+                    }
+                if result["refunds"]:
+                    reply = "Перенос не состоялся. Администратор проверяет возврат."
+                elif result["status"] == "rebooked" and result["paid"] == "succeeded":
+                    reply = f"Оплата подтверждена. Вы записаны на {format_moment(slot)}."
+                elif result["paid"] == "pending":
+                    reply = "ЮKassa пока не подтвердила оплату. Напишите чуть позже, я проверю ещё раз."
+                else:
+                    reply = "Оплата не подтверждена. Перенос не выполнен."
+    elif can_accept:
         if intent == "decline":
             when = format_moment(later) if later else "вашу запись"
             reply = decision.reply or f"Хорошо, {person.name}. Запись на {when} остаётся."
@@ -1636,9 +1679,7 @@ def _chat_html(store: Store, dialogue_id: str) -> str:
             confirm = (
                 f'<p><a href="{html.escape(payment["confirmation_url"])}" target="_blank" '
                 'rel="noopener noreferrer">Перейти к оплате в ЮKassa</a></p>'
-                f"<form method=\"post\" action=\"/payments/{html.escape(payment['id'])}/confirm\">"
-                "<button type=\"submit\">Проверить оплату</button></form>"
-                "<p class=\"note\">Пока оплата не прошла, слот не занимаем.</p>"
+                "<p class=\"note\">После оплаты напишите «Я всё оплатил» — я проверю платёж.</p>"
             )
     channel_note = (
         "Этот разговор идёт в веб-чате: в SMS или письме была ссылка сюда."

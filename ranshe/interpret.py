@@ -14,6 +14,19 @@ from ranshe.llm import OpenAICompatibleCompleter
 _DECLINE = ("не смогу", "не успею", "оставлю свою", "не буду", "в следующий раз")
 
 
+_PAID_REPORT = re.compile(
+    r"(?:(?:я|все|уже)\s+)*(?:оплатила?|заплатила?)(?:\s+(?:аванс|все))?"
+    r"|(?:проверьте|проверь)\s+оплату"
+)
+
+
+def reports_paid(text: str) -> bool:
+    """A client says they paid, or asks us to check, without a model deciding the money arrived."""
+
+    folded = text.casefold().replace("ё", "е").strip(" .!")
+    return _PAID_REPORT.fullmatch(folded) is not None
+
+
 def keyword_interpret(text: str) -> str:
     folded = text.casefold().replace("ё", "е")
     if "?" in folded:
@@ -46,6 +59,9 @@ CHAT_PROMPT = (
     "Ссылку выдаёт сервер, запись переносится только после проверки оплаты. "
     "Если payment_available=false, за это окно уже идёт оплата другим клиентом. "
     "Если платежа ещё нет, не говори, что ссылка готова. "
+    "Если клиент сообщает об оплате или спрашивает, поступил ли аванс, "
+    "вызови check_payment при наличии этой функции. "
+    "Никогда не подтверждай поступление денег со слов клиента. "
     "После ответа на вопрос один раз спроси, подходит ли названное окно. "
     "Не повторяй этот вопрос в каждом сообщении. "
     "Если клиент назвал правило на будущее — час, дни недели или отказ от ранних переносов — "
@@ -59,6 +75,12 @@ CHAT_PROMPT = (
     "принял offered_start. В start_at только это окно. Сумма — только deposit из данных; "
     "другую сумму не называй и в функцию не передавай."
 )
+
+CHECK_PAYMENT = {
+    "name": "check_payment",
+    "description": "Сверить статус уже выданного этому клиенту платежа с ЮKassa.",
+    "parameters": {"type": "object", "properties": {}},
+}
 
 REQUEST_PAYMENT = {
     "name": "request_payment_link",
@@ -121,6 +143,8 @@ class ReplyReader:
         return decision.action or "unclear", decision.source
 
     def respond(self, text: str, context=None) -> Decision:
+        if reports_paid(text):
+            return Decision("check_payment")
         if self.completer is None:
             action = keyword_interpret(text)
             return Decision(None if action == "unclear" else action)
@@ -129,6 +153,8 @@ class ReplyReader:
         source = self.completer.model_name
         open_offer = facts.get("offer_status", "open") == "open"
         functions = [KEEP_VISIT, SAVE_CONSTRAINT] if open_offer else []
+        if facts.get("can_check_payment"):
+            functions.append(CHECK_PAYMENT)
         if open_offer and facts.get("offered_start") and facts.get("payment_available", True):
             functions.append(REQUEST_PAYMENT)
         system = CHAT_PROMPT + "\nДанные системы записи: " + json.dumps(facts, ensure_ascii=False)
@@ -146,6 +172,8 @@ class ReplyReader:
             if payment_arguments_match(answer.arguments, facts):
                 return Decision("agree", source)
             return Decision(None, source, _rejected_reply(facts))
+        if answer.function == "check_payment" and CHECK_PAYMENT in functions and not answer.arguments:
+            return Decision("check_payment", source)
         if answer.function == "keep_current_visit" and KEEP_VISIT in functions and not answer.arguments:
             return Decision("decline", source)
         if answer.function == "save_client_constraint" and SAVE_CONSTRAINT in functions:

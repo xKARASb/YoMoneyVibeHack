@@ -40,6 +40,15 @@ def decline():
 
 
 class GigaTests(unittest.TestCase):
+    def test_model_can_ask_to_verify_only_the_callers_payment(self):
+        call = {"name": "check_payment", "arguments": {}}
+        for available in (True, False):
+            with self.subTest(available=available):
+                replies = iter([token(), turn(call=call, reason="function_call")])
+                reader = ReplyReader(GigaChatCompleter("key", transport=lambda *args: next(replies)))
+                result = reader.respond("Деньги дошли?", {"can_check_payment": available})
+                self.assertEqual(result.action, "check_payment" if available else None)
+
     def test_other_clients_pending_payment_takes_precedence_over_model_decline(self):
         app = create_app(":memory:", env={"LLM_PROVIDER": "demo"})
         with closing(app.state.store.conn), TestClient(app) as client:
