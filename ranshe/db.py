@@ -63,7 +63,17 @@ CREATE TABLE IF NOT EXISTS cases (
     status TEXT NOT NULL,
     winner_client_id TEXT,
     created_at TEXT NOT NULL,
-    offer_expires_at TEXT
+    offer_expires_at TEXT,
+    pool_source TEXT
+);
+CREATE TABLE IF NOT EXISTS pool_choices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    include INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    source TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS exclusions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -140,6 +150,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     case_columns = {row[1] for row in conn.execute("PRAGMA table_info(cases)")}
     if "offer_expires_at" not in case_columns:
         conn.execute("ALTER TABLE cases ADD COLUMN offer_expires_at TEXT")
+    if "pool_source" not in case_columns:
+        conn.execute("ALTER TABLE cases ADD COLUMN pool_source TEXT")
     appointment_columns = {row[1] for row in conn.execute("PRAGMA table_info(appointments)")}
     if "prepaid" not in appointment_columns:
         conn.execute("ALTER TABLE appointments ADD COLUMN prepaid INTEGER NOT NULL DEFAULT 0")

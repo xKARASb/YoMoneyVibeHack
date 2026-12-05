@@ -23,6 +23,7 @@ from ranshe.constraints import constraints_for_clients, load_constraints, save_c
 from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
+from ranshe.classify import select_pool
 from ranshe.facts import load_local_visits
 from ranshe.guards import CHAT_CALL_BUDGET, MODEL_FALLBACK, TURN_CAP_REPLY, chat_calls, spend_chat_call
 from ranshe.interpret import Decision, build_reader
@@ -39,7 +40,7 @@ from ranshe.rebook import (
     transfer_visit,
 )
 from ranshe.schedule import default_fixture_path, load_businesses
-from ranshe.story import LATER_THAN, invite_text
+from ranshe.story import invite_text
 from ranshe.studio import register_studio, matching_requests
 from ranshe.yclients_bridge import build_access
 from ranshe.yclients_webhook import register_yclients_webhook
@@ -99,6 +100,8 @@ def create_app(
     app.state.env = settings
     app.state.gateway = build_payments(settings)
     app.state.reader = build_reader(settings)
+    # Separate from the chat client: a test double on the reader must not consume this call.
+    app.state.pool_completer = None if app.state.reader.completer is None else build_reader(settings).completer
     app.state.clock = clock or (lambda: datetime.now(MOSCOW))
     app.state.shop_id = str(settings.get("YOOKASSA_SHOP_ID") or "").strip()
     app.state.test_payments = bool(
@@ -352,35 +355,45 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     price = decimal_of(service["price"])
     amount = deposit_amount(price, rate)
     slot = parse_local(appointment["starts_at"])
-    horizon = slot + LATER_THAN
     if app.state.yclients is not None and not business["id"].startswith("payment-demo-"):
         visits = app.state.yclients.pool_visits(conn, business["id"], appointment_id, slot)
     else:
         visits = load_local_visits(conn, business["id"], appointment_id, slot)
-    pool = []
+    candidates = []
     excluded = []
     seen: set[str] = set()
     for visit in visits:
         if visit["client_id"] in seen:
             continue
         if visit["service_id"] != appointment["service_id"]:
-            excluded.append((visit["name"], "другая услуга"))
+            excluded.append((visit["client_id"], visit["name"], "другая услуга"))
             seen.add(visit["client_id"])
             continue
         if visit["client_id"] == appointment["client_id"]:
-            excluded.append((visit["name"], "клиент отменённой записи"))
+            excluded.append((visit["client_id"], visit["name"], "клиент отменённой записи"))
             seen.add(visit["client_id"])
             continue
-        if parse_local(visit["starts_at"]) < horizon:
-            excluded.append((visit["name"], "запись ближе семи дней"))
+        if parse_local(visit["starts_at"]) <= slot:
+            excluded.append((visit["client_id"], visit["name"], "визит не позже слота"))
             seen.add(visit["client_id"])
             continue
         seen.add(visit["client_id"])
-        pool.append(visit)
-    if business["id"].startswith("payment-demo-studio-"):
+        candidates.append(visit)
+    studio = business["id"].startswith("payment-demo-studio-")
+    if studio:
         eligible = matching_requests(conn, business["id"], slot, _moment_now())
-        pool = [visit for visit in pool if visit["client_id"] in eligible]
-    elif len(pool) < 3:
+        candidates = [visit for visit in candidates if visit["client_id"] in eligible]
+    slot_fact = {
+        "appointment_id": appointment_id,
+        "starts_at": moment_iso(slot),
+        "weekday": slot.astimezone(MOSCOW).weekday(),
+        "service_id": service["id"],
+        "service_name": service["name"],
+        "duration_minutes": service["duration_minutes"],
+        "specialist": appointment["specialist"],
+    }
+    pool, pool_source, decisions = select_pool(app.state.pool_completer, slot_fact, candidates)
+    if pool_source == "rule" and not studio and len(pool) < 3:
         raise PrecheckError("В пуле должно быть несколько клиентов на один слот.")
     case_id = "case-" + uuid.uuid4().hex[:12]
     conn.execute(
@@ -390,8 +403,8 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     conn.execute(
         """
         INSERT INTO cases (
-            id, business_id, appointment_id, status, winner_client_id, created_at, offer_expires_at
-        ) VALUES (?, ?, ?, 'open', NULL, ?, ?)
+            id, business_id, appointment_id, status, winner_client_id, created_at, offer_expires_at, pool_source
+        ) VALUES (?, ?, ?, 'open', NULL, ?, ?, ?)
         """,
         (
             case_id,
@@ -399,13 +412,44 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
             appointment_id,
             _now(),
             moment_iso(offer_deadline(_moment_now())),
+            pool_source,
         ),
     )
-    for name, reason in excluded:
+    for client_id, name, reason in excluded:
         conn.execute(
             "INSERT INTO exclusions (case_id, name, reason) VALUES (?, ?, ?)",
             (case_id, name, reason),
         )
+        _remember_choice(conn, case_id, client_id, name, False, reason, "rule")
+    for decision in decisions:
+        if decision["include"]:
+            continue
+        conn.execute(
+            "INSERT INTO exclusions (case_id, name, reason) VALUES (?, ?, ?)",
+            (case_id, decision["name"], decision["reason"]),
+        )
+    for decision in decisions:
+        _remember_choice(
+            conn,
+            case_id,
+            decision["client_id"],
+            decision["name"],
+            decision["include"],
+            decision["reason"],
+            pool_source,
+        )
+    choice_text = "; ".join(
+        f"{item['name']} {'в пуле' if item['include'] else 'не в пуле'} — {item['reason']}"
+        for item in decisions
+    )
+    _event(
+        conn,
+        case_id,
+        "pool",
+        f"{pool_source}: {choice_text}" if choice_text else pool_source,
+        channel="yclients",
+        mode=pool_source,
+    )
     _event(
         conn,
         case_id,
@@ -463,6 +507,16 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
         )
     conn.commit()
     return _case_payload(store, app, case_id)
+
+
+def _remember_choice(conn, case_id: str, client_id: str, name: str, include: bool, reason: str, source: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO pool_choices (case_id, client_id, name, include, reason, source)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (case_id, client_id, name, 1 if include else 0, reason, source),
+    )
 
 
 class _Turn:
@@ -1390,6 +1444,20 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
                 (case_id,),
             ).fetchall()
         ],
+        "pool_source": case["pool_source"] or "rule",
+        "choices": [
+            {
+                "client_id": row["client_id"],
+                "client_name": row["name"],
+                "include": bool(row["include"]),
+                "reason": row["reason"],
+                "source": row["source"],
+            }
+            for row in conn.execute(
+                "SELECT * FROM pool_choices WHERE case_id = ? ORDER BY id",
+                (case_id,),
+            ).fetchall()
+        ],
         "told_slot_gone": told,
         "constraints": constraints_for_clients(
             conn,
@@ -1560,6 +1628,15 @@ def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
     excluded = ", ".join(
         f"{html.escape(item['name'])} ({html.escape(item['reason'])})" for item in payload["excluded"]
     ) or "нет"
+    source = payload.get("pool_source") or "rule"
+    source_label = "правило 7 дней" if source == "rule" else source
+    choice_items = "".join(
+        "<li>"
+        f"{html.escape(item['client_name'])} — "
+        f"{'в пуле' if item['include'] else 'не в пуле'}, "
+        f"{html.escape(item['reason'])}</li>"
+        for item in payload.get("choices") or []
+    )
     link = payload["link"] or "—"
     body = (
         f"<p><a href=\"/admin\">Журнал</a></p>"
@@ -1577,6 +1654,8 @@ def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
         )
         + _refund_lines(payload["refunds"])
         + f"<p>Ссылка на оплату: {html.escape(link)}</p>"
+        f"<p>Пул собрал: {html.escape(source_label)}.</p>"
+        f"<ul>{choice_items}</ul>"
         f"<p>Не вошли в пул: {excluded}.</p>"
         "<h2>Диалоги</h2><ul>"
         + "".join(chats)
