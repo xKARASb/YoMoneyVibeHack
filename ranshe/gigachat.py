@@ -127,6 +127,33 @@ class GigaChatCompleter:
             },
             ensure_ascii=False,
         ).encode()
+        content = self._generate(body)
+        if content is None:
+            return '{"action":"unclear"}'
+        if content:
+            return content
+
+        # The API can return HTTP 200 and finish_reason=stop with empty text
+        # for a structured response. A text-only retry cannot authorize payment.
+        text_request = {
+            "model": self.model_name,
+            "max_tokens": 240,
+            "messages": [
+                {"role": "system", "content": (
+                    "Ты администратор сервиса записи. Коротко ответь по-русски на последнее сообщение "
+                    "клиента обычным текстом, используя факты о приёме, статус окна и историю диалога. "
+                    "Отвечай на заданный вопрос. Не предлагай закрытое окно, не добавляй ссылок, "
+                    "не обещай оплату или перенос. Если сведений мало, задай уточняющий вопрос."
+                )},
+                {"role": "user", "content": user},
+            ],
+        }
+        answer = self._generate(json.dumps(text_request, ensure_ascii=False).encode())
+        if not answer:
+            raise PrecheckError("GigaChat вернул пустой ответ.")
+        return json.dumps({"action": "unclear", "reply": answer}, ensure_ascii=False)
+
+    def _generate(self, body: bytes) -> str | None:
         rejected = None
         for attempt in range(2):
             token = self._access_token(rejected)
@@ -150,12 +177,12 @@ class GigaChatCompleter:
             try:
                 choice = json.loads(response.body)["choices"][0]
                 if choice.get("finish_reason", "stop") != "stop":
-                    return '{"action":"unclear"}'
+                    return None
                 content = choice["message"]["content"]
-                if not isinstance(content, str) or not content.strip():
+                if not isinstance(content, str):
                     raise ValueError()
             except (ValueError, KeyError, IndexError, TypeError):
                 raise PrecheckError(
                     "GigaChat вернул ответ без текста решения."
                 ) from None
-            return content
+            return content.strip()

@@ -223,6 +223,22 @@ class GigaTests(unittest.TestCase):
         result = reader.respond("А сколько длится приём?")
         self.assertEqual((result.action, result.reply), ("unclear", "Приём длится 30 минут."))
 
+    def test_empty_structured_completion_can_answer_without_authorizing_a_payment(self):
+        def text_response(text):
+            return reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": text}}]})
+
+        responses = iter([token(), text_response(""), text_response("Приём длится полчаса.")])
+        requests = []
+        def transport(url, headers, body, timeout):
+            if url == CHAT_URL:
+                requests.append(json.loads(body))
+            return next(responses)
+
+        result = ReplyReader(GigaChatCompleter("test-key", transport=transport)).respond("Сколько это займёт?")
+        self.assertEqual((result.action, result.reply), ("unclear", "Приём длится полчаса."))
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("response_format", requests[1])
+
     def test_old_decline_is_migrated(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
