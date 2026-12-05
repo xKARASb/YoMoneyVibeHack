@@ -1,4 +1,4 @@
-"""How a client reply is read. Clear phrases stay in code. A model is used only when a key is set and the phrase is not clear."""
+"""Conversation and optional booking actions for the client chat."""
 
 import base64
 import json
@@ -20,15 +20,53 @@ def keyword_interpret(text: str) -> str:
         return "decline"
     if any(mark in folded for mark in _DECLINE):
         return "decline"
-    if re.search(r"\b(?:беру|согласен|согласна)\b", folded):
+    if re.fullmatch(r"(?:беру(?: это время)?|согласен|согласна)[.! ]*", folded.strip()):
         return "agree"
     return "unclear"
 
 
+CHAT_PROMPT = (
+    "Ты виртуальный администратор сервиса записи «Раньше». Веди диалог по-русски, на вы. "
+    "Отвечай на сам вопрос живым коротким текстом. Помни уточнения и поправки клиента, "
+    "особенно последнее изменение планов. Если спросили цену, мастера или длительность, "
+    "ответь по существу. Не заканчивай каждый ответ предложением оплатить. "
+    "Не проси писать кодовые слова. Если клиент меняет время или мастера, сверь это с данными: "
+    "ты видишь только указанное предложение. Если оно не подходит, скажи, что сейчас видишь "
+    "только это окно. Не обещай искать свободные часы, перезванивать или писать позже. "
+    "Не выдумывай другие окна, цены, ссылки или переносы. "
+    "Пока обсуждают детали, варианты, условия, сомнения или задают вопросы, просто отвечай. "
+    "Если решение неоднозначно, задай один вопрос по сути. Если последнее сообщение явно "
+    "подтверждает конкретное предложенное время или просит ссылку за него, используй функцию "
+    "request_payment_link. «Готов оплатить» после обсуждения однозначно выбранного окна достаточно. "
+    "Если осталось условие или клиент исправил время, сначала проясни его. Никаких действий "
+    "на «я пока подумаю» или «сколько аванс?». При окончательном "
+    "отказе от переноса используй keep_current_visit. Учитывай статус предложения. "
+    "Ссылку выдаёт сервер, запись переносится только после проверки оплаты. "
+    "Если payment_available=false, за это окно уже идёт оплата другим клиентом. "
+    "Если платежа ещё нет, не говори, что ссылка готова."
+)
+
+REQUEST_PAYMENT = {
+    "name": "request_payment_link",
+    "description": "Выдать ссылку на аванс за конкретное открытое окно, явно принятое клиентом. "
+                   "Вопрос о цене, другое время и согласие с условием требуют обычного ответа.",
+    "parameters": {"type": "object", "properties": {
+        "start_at": {"type": "string", "description": "Дата и время окна, выбранного клиентом, "
+                                                     "по Москве в формате YYYY-MM-DD HH:MM."}
+    }, "required": ["start_at"]},
+}
+KEEP_VISIT = {
+    "name": "keep_current_visit",
+    "description": "Отметить окончательный отказ от предложенного переноса. "
+                   "Клиент прямо просит оставить прежнюю запись или сообщает, что не придёт раньше.",
+    "parameters": {"type": "object", "properties": {}},
+}
+
+
 @dataclass(frozen=True)
 class Decision:
-    action: str
-    source: str
+    action: str | None = None
+    source: str = "local"
     reply: str = ""
 
 
@@ -38,42 +76,43 @@ class ReplyReader:
         self.name = "language-model" if completer is not None else "deterministic"
 
     def interpret(self, text: str) -> str:
-        action, _ = self.interpret_with_source(text)
-        return action
+        return self.interpret_with_source(text)[0]
 
     def interpret_with_source(self, text: str) -> tuple[str, str]:
         decision = self.respond(text)
-        return decision.action, decision.source
+        return decision.action or "unclear", decision.source
 
     def respond(self, text: str, context=None) -> Decision:
-        quick = keyword_interpret(text)
-        if quick != "unclear" or self.completer is None:
-            return Decision(quick, "local")
-        raw = self.completer.complete(
-            "Ты администратор сервиса записи «Раньше». Верни JSON с полями action и reply. "
-            "Определи action по последней реплике: agree — явно принимает предложенное время, "
-            "decline — явно отказывается, unclear — вопрос, условное согласие, приветствие или другая тема. "
-            "В reply ответь клиенту по-русски в одном-трёх предложениях. Отвечай прямо на его вопрос "
-            "по фактам записи. Учитывай переписку и не повторяй приглашение в каждой реплике. "
-            "При нехватке сведений задай один конкретный вопрос. На постороннюю просьбу кратко "
-            "объясни, с чем можешь помочь. Сведения о доступности бери из текущего статуса, "
-            "а не из старых приглашений. Не предлагай закрытое окно, не придумывай цены, даты, "
-            "ссылки или совершённые платежи и переносы. Ты отвечаешь на вопросы, действия выполняет сервер.",
-            json.dumps({"context": context or {}, "message": text}, ensure_ascii=False),
-        )
-        raw = raw.strip()
-        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.IGNORECASE | re.DOTALL)
-        try:
-            data = json.loads(fenced.group(1) if fenced else raw)
-            action = data["action"]
-            answer = data.get("reply")
-        except (json.JSONDecodeError, KeyError, TypeError):
-            return Decision("unclear", self.completer.model_name)
-        if action not in ("decline", "agree", "unclear"):
-            return Decision("unclear", self.completer.model_name)
-        if not isinstance(answer, str) or len(answer) > 1800 or re.search(r"https?://|www\.", answer, re.I):
-            answer = ""
-        return Decision(action, self.completer.model_name, answer.strip())
+        if self.completer is None:
+            action = keyword_interpret(text)
+            return Decision(None if action == "unclear" else action)
+        facts = dict(context or {})
+        history = facts.pop("history", [])
+        source = self.completer.model_name
+        open_offer = facts.get("offer_status", "open") == "open"
+        functions = [KEEP_VISIT] if open_offer else []
+        if open_offer and facts.get("offered_start") and facts.get("payment_available", True):
+            functions.append(REQUEST_PAYMENT)
+        system = CHAT_PROMPT + "\nДанные системы записи: " + json.dumps(facts, ensure_ascii=False)
+        messages = [{"role": "system", "content": system}]
+        for message in history:
+            role = "assistant" if message["role"] == "agent" else "user"
+            messages.append({"role": role, "content": message["text"]})
+        messages.append({"role": "user", "content": text})
+        answer = self.completer.complete(messages, functions)
+        if answer.function is None:
+            if (not answer.text or len(answer.text) > 2000
+                    or re.search(r"https?://|www\.", answer.text, re.I)):
+                raise PrecheckError("В ответе нет подходящего текста для клиента.")
+            return Decision(None, source, answer.text)
+        if (answer.function == "request_payment_link" and REQUEST_PAYMENT in functions
+                and answer.arguments == {"start_at": facts["offered_start"]}):
+            return Decision("agree", source)
+        if answer.function == "keep_current_visit" and KEEP_VISIT in functions and not answer.arguments:
+            return Decision("decline", source)
+        if open_offer and facts.get("offered_time"):
+            return Decision(None, source, f"Доступное окно — {facts['offered_time']}. Вам подходит это время?")
+        return Decision(None, source, facts.get("status_detail") or "Какое время вы имеете в виду?")
 
 
 def build_reader(env) -> ReplyReader:

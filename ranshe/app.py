@@ -528,17 +528,24 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     if reader.completer is not None:
         # The latest client message is already saved and is sent separately.
         recent = conn.execute(
-            "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 6 OFFSET 1",
+            "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 20 OFFSET 1",
             (dialogue_id,),
         ).fetchall()
         price = decimal_of(service["price"])
         rate = decimal_of(business["deposit_rate"])
+        payment = conn.execute(
+            "SELECT client_id, status FROM payments WHERE case_id = ?", (case["id"],)
+        ).fetchone()
         context = {
             "business": business["name"], "service": service["name"],
             "specialist": appointment["specialist"], "duration_minutes": service["duration_minutes"],
             "price": money_string(price), "deposit": money_string(deposit_amount(price, rate)),
             "currency": service["currency"], "deposit_rate": rate_label(rate),
             "offered_time": format_moment(slot), "current_time_of_visit": format_moment(later) if later else None,
+            "offered_start": slot.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M"),
+            "now": format_moment(_moment_now()),
+            "payment_available": payment is None or payment["client_id"] == person.id,
+            "payment_status": payment["status"] if payment and payment["client_id"] == person.id else None,
             "offer_status": intent, "status_detail": reply,
             "history": [
                 {"role": row["role"], "text": re.sub(r"https?://\S+", "[ссылка]", row["body"])[:800]}
@@ -548,13 +555,16 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     try:
         decision = reader.respond(text, context)
     except PrecheckError:
-        decision = Decision("unclear", "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
+        decision = Decision(None, "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
+    expired_during_reply = intent == "open" and _mark_expired(conn, case)
+    if expired_during_reply:
+        intent, reply = "expired", _silence_reply(person.name, slot, later)
     can_accept = intent == "open"
     if can_accept:
         intent = decision.action
     conn.execute(
         "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
-        (intent, decision.source, client_event_id),
+        (decision.action if can_accept else None, decision.source, client_event_id),
     )
     if can_accept:
         if intent == "decline":
@@ -565,12 +575,8 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
                 store, app, case, business, service, appointment, person, dialogue, slot
             )
         else:
-            reply = decision.reply or (
-                f"Подойдёт более ранняя запись на {format_moment(slot)}? "
-                "Если хотите перенести запись, напишите «Беру». "
-                "Если удобнее прежнее время — «Не смогу»."
-            )
-    elif decision.action == "unclear" and decision.reply and decision.source != "unavailable":
+            reply = decision.reply or f"Для переноса доступно {format_moment(slot)}. Вам подходит это время?"
+    elif not expired_during_reply and decision.action is None and decision.reply and decision.source != "unavailable":
         # Closed offers can answer questions, but cannot create a payment or reopen the slot.
         reply = decision.reply
     mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
@@ -718,8 +724,8 @@ def _agree(store, app, case, business, service, appointment, person, dialogue, s
 
 def _pay_reply(name: str, slot: datetime, rate: Decimal, amount: Decimal, url: str) -> str:
     return (
-        f"{name}, фиксирую {format_moment(slot)}. "
-        f"Аванс {rate_label(rate)} — {money_string(amount)} ₽.\n"
+        f"{name}, аванс за запись на {format_moment(slot)} — "
+        f"{money_string(amount)} ₽ ({rate_label(rate)}).\n"
         f"Ссылка на оплату: {url}"
     )
 
@@ -1259,10 +1265,14 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
             (business["id"], case["winner_client_id"]),
         ).fetchone()
         winner_name = winner["name"] if winner else None
-    declined = []
+    declined = {}
     for event in events:
-        if event["kind"] == "client" and event["reply_intent"] == "decline":
-            declined.append(event["client_name"])
+        if event["kind"] != "client":
+            continue
+        if event["reply_intent"] == "decline":
+            declined[event["client_id"]] = event["client_name"]
+        elif event["reply_intent"] == "agree":
+            declined.pop(event["client_id"], None)
     told = [event["client_name"] for event in events if event["kind"] == "slot_gone"]
     return {
         "case_id": case["id"],
@@ -1290,7 +1300,7 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
             for row in dialogues
         ],
         "excluded": [{"name": row["name"], "reason": row["reason"]} for row in exclusions],
-        "declined": declined,
+        "declined": list(declined.values()),
         "winner": winner_name,
         "payment_mode": payment["mode"] if payment else None,
         "paid": payment["status"] if payment else None,
@@ -1450,7 +1460,7 @@ def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
     for event in payload["events"]:
         who = event["client_name"] or ""
         decision = ""
-        if event["reply_intent"]:
+        if event["reply_source"] or event["reply_intent"]:
             source = event["reply_source"]
             if source == "local":
                 source = "Локальные правила"

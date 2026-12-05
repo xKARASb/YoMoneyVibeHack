@@ -1,4 +1,4 @@
-"""One real model request with a synthetic reply. Never sends messages or creates payments."""
+"""Check a conversational answer and an explicit decision with synthetic appointment data."""
 
 import getpass
 import sys
@@ -16,18 +16,23 @@ def main():
         )
     try:
         reader = build_reader(env)
-        action = reader.interpret(
-            "Сегодня у меня другие планы, пожалуйста, сохраните прежнюю дату."
-        )
+        facts = {"service": "Стрижка", "duration_minutes": 45, "offer_status": "open"}
+        answer = reader.respond("Сколько длится стрижка?", facts)
         model = reader.completer.model_name
-        if action != "decline":
+        if answer.action or not any(s in answer.reply.casefold() for s in ("45", "сорок пять")):
+            print(f"{model}: не получен ответ о длительности стрижки.", file=sys.stderr)
+            return 1
+        decision = reader.respond(
+            "Сегодня у меня другие планы, пожалуйста, сохраните прежнюю дату.", facts
+        )
+        if decision.action != "decline":
             print(
-                f"{model}: получен ответ, ожидали decline, получили {action}.",
+                f"{model}: ожидали явный отказ от переноса, получили {decision.action}.",
                 file=sys.stderr,
             )
             return 1
         print(
-            f"{model}: OAuth и генерация прошли. Распознан отказ от текущего предложения (decline)."
+            f"{model}: получен текстовый ответ про 45 минут и отдельный отказ от переноса (decline)."
         )
         return 0
     except PrecheckError as error:
