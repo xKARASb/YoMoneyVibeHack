@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 
 from ranshe.errors import PrecheckError
+from ranshe.guards import CHAT_TIMEOUT
 from ranshe.http import HttpResult
 
 
@@ -77,7 +78,7 @@ class OpenAICompatibleCompleter:
                 "Content-Type": "application/json",
             },
             body,
-            45,
+            CHAT_TIMEOUT,
         )
         text = result.body.decode("utf-8", "replace")
         if self._api_key:

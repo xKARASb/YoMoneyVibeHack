@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 
 from ranshe.errors import PrecheckError
+from ranshe.guards import CHAT_TIMEOUT
 from ranshe.http import urllib_post
 from ranshe.llm import AssistantMessage, read_assistant_message
 
@@ -129,7 +130,7 @@ class GigaChatCompleter:
                     "Accept": "application/json",
                 },
                 body,
-                25,
+                CHAT_TIMEOUT,
             )
             if response.status == 401 and attempt == 0:
                 rejected = token

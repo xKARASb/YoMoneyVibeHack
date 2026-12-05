@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ranshe.constraints import normalize_constraint
 from ranshe.errors import PrecheckError
+from ranshe.guards import client_confirms, prose_conflicts, replacement_reply
 from ranshe.gigachat import GigaChatCompleter
 from ranshe.llm import OpenAICompatibleCompleter
 
@@ -131,24 +132,34 @@ class ReplyReader:
         messages.append({"role": "user", "content": text})
         answer = self.completer.complete(messages, functions)
         if answer.function is None:
-            if (not answer.text or len(answer.text) > 2000
-                    or re.search(r"https?://|www\.", answer.text, re.I)):
+            if not _acceptable_reply(answer.text):
                 raise PrecheckError("В ответе нет подходящего текста для клиента.")
-            return Decision(None, source, answer.text)
+            return Decision(None, source, _guarded_text(answer.text, facts))
         if (answer.function == "request_payment_link" and REQUEST_PAYMENT in functions
                 and answer.arguments == {"start_at": facts["offered_start"]}):
-            return Decision("agree", source)
+            if client_confirms(text):
+                return Decision("agree", source)
+            return Decision(None, source, _rejected_reply(facts))
         if answer.function == "keep_current_visit" and KEEP_VISIT in functions and not answer.arguments:
             return Decision("decline", source)
         if answer.function == "save_client_constraint" and SAVE_CONSTRAINT in functions:
-            return _constraint_decision(answer.text, answer.arguments, source, facts)
-        if open_offer and facts.get("offered_time"):
-            return Decision(None, source, f"Доступное окно — {facts['offered_time']}. Вам подходит это время?")
-        return Decision(None, source, facts.get("status_detail") or "Какое время вы имеете в виду?")
+            decision = _constraint_decision(answer.text, answer.arguments, source, facts)
+            return Decision(None, source, _guarded_text(decision.reply, facts), decision.constraint)
+        return Decision(None, source, _rejected_reply(facts))
 
 
 def _acceptable_reply(text: str) -> bool:
     return bool(text) and len(text) <= 2000 and not re.search(r"https?://|www\.", text, re.IGNORECASE)
+
+
+def _guarded_text(text: str, facts: dict) -> str:
+    if text and prose_conflicts(text, facts):
+        return replacement_reply(facts)
+    return text
+
+
+def _rejected_reply(facts: dict) -> str:
+    return replacement_reply(facts)
 
 
 def _constraint_decision(text: str, arguments, source: str, facts: dict) -> Decision:
