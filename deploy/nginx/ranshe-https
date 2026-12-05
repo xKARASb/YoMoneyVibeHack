@@ -13,9 +13,9 @@ server {
     add_header Cache-Control "no-store" always;
     if ($ranshe_cross_site_write) { return 403; }
 
-    # The app is the site. / opens the admin panel. /health stays public.
+    # The site opens the studio schedule. /health stays public.
     # Host is the public name so chat links use https://yokassahack.xkarasb.space.
-    location = / { return 302 /admin; }
+    location = / { return 302 /studio; }
     location = /health {
         auth_basic off;
         proxy_pass http://127.0.0.1:8000;
