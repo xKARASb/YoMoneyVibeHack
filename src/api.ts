@@ -127,11 +127,11 @@ export interface AdminOverview {
 }
 
 export interface ChatMessageResponse {
+  dialogue_id?: string;
   reply?: string;
   intent?: string | null;
-  source?: string | null;
-  payment_url?: string | null;
-  status?: string;
+  payment_id?: string | null;
+  confirmation_url?: string | null;
 }
 
 async function request(path: string, options?: RequestInit) {

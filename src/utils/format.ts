@@ -12,7 +12,7 @@ const CASE_STATUS_MAP: Record<string, { label: string; variant: BadgeVariant }> 
 const PAYMENT_STATUS_MAP: Record<string, { label: string; variant: BadgeVariant }> = {
   pending: { label: 'Ожидает оплаты', variant: 'warning' },
   succeeded: { label: 'Оплачено', variant: 'success' },
-  demo_paid: { label: 'Оплачено (демо)', variant: 'success' },
+  'demo-paid': { label: 'Оплачено (демо)', variant: 'success' },
   canceled: { label: 'Отменено', variant: 'alert' },
 };
 
@@ -61,6 +61,11 @@ export function getCaseStatusMetaByLabel(label: string) {
     (item) => item.label.toLowerCase() === label.toLowerCase()
   );
   return found ?? { label, variant: 'neutral' as BadgeVariant };
+}
+
+/** Backend statuses that mean the deposit was accepted. `demo-paid` keeps its hyphen. */
+export function isPaidStatus(status: string | null | undefined): boolean {
+  return status === 'succeeded' || status === 'demo-paid';
 }
 
 export function getPaymentStatusMeta(status: string | null) {

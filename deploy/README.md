@@ -6,11 +6,14 @@ nginx передаёт приложению `Host: yokassahack.xkarasb.space` и
 
 | Адрес | Куда |
 | --- | --- |
-| `https://yokassahack.xkarasb.space/` | редирект на `/admin` |
-| `https://yokassahack.xkarasb.space/admin` | панель приложения, `127.0.0.1:8000` |
-| `https://yokassahack.xkarasb.space/chat/…`, `/payments/…`, `/yclients/webhook`, `/yclients/appointments` | то же приложение |
-| `https://yokassahack.xkarasb.space/yclients/` | журнал эмулятора, `127.0.0.1:8001` |
+| `https://yokassahack.xkarasb.space/` | редирект на `/studio` |
+| `https://yokassahack.xkarasb.space/admin`, `/admin/cases/…`, `/yclients/` | собранная React-панель из `dist/` |
+| `https://yokassahack.xkarasb.space/service/…` | приложение, префикс `/service` снимается |
+| `https://yokassahack.xkarasb.space/journal-api/…` | эмулятор, префикс `/journal-api` снимается |
+| `https://yokassahack.xkarasb.space/chat/…`, `/payments/…`, `/yclients/webhook`, `/yclients/appointments`, `/studio` | приложение напрямую |
 | `https://yokassahack.xkarasb.space/health` | без пароля |
+
+Сборка панели: `sh deploy/build-spa.sh` из корня репозитория. Готовые файлы копируются в `/var/www/ranshe-admin` (nginx не читает домашний каталог). `dist/` не коммитится.
 
 Приложение ходит в эмулятор по `YCLIENTS_BASE_URL=http://127.0.0.1:8001`. Эмулятор шлёт вебхук на `http://127.0.0.1:8000/yclients/webhook`. Снаружи API эмулятора не публикуется: наружу выведены страница, форма отмены и опрос журнала запросов.
 
