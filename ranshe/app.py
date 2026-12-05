@@ -7,6 +7,7 @@ not move the visit.
 
 import contextvars
 import html
+import re
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -20,7 +21,7 @@ from ranshe.clock import MOSCOW, format_moment, moment_iso
 from ranshe.db import Store, decimal_of, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
-from ranshe.interpret import build_reader
+from ranshe.interpret import Decision, build_reader
 from ranshe.models import Person
 from ranshe.money import deposit_amount, money_string, rate_label
 from ranshe.rebook import (
@@ -486,29 +487,63 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     elif appointment["status"] != "cancelled":
         reply = _slot_gone_text(person.name, slot, later)
         intent = "slot_gone"
-    elif _deadline_passed(case):
+    elif case["status"] == "expired" or _deadline_passed(case):
         _mark_expired(conn, case)
         reply = _silence_reply(person.name, slot, later)
         intent = "expired"
     else:
-        intent, source = app.state.reader.interpret_with_source(text)
-        conn.execute(
-            "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
-            (intent, source, client_event_id),
-        )
+        intent, reply = "open", ""
+
+    reader = app.state.reader
+    context = None
+    if reader.completer is not None:
+        # The latest client message is already saved and is sent separately.
+        recent = conn.execute(
+            "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 6 OFFSET 1",
+            (dialogue_id,),
+        ).fetchall()
+        price = decimal_of(service["price"])
+        rate = decimal_of(business["deposit_rate"])
+        context = {
+            "business": business["name"], "service": service["name"],
+            "specialist": appointment["specialist"], "duration_minutes": service["duration_minutes"],
+            "price": money_string(price), "deposit": money_string(deposit_amount(price, rate)),
+            "currency": service["currency"], "deposit_rate": rate_label(rate),
+            "offered_time": format_moment(slot), "current_time_of_visit": format_moment(later) if later else None,
+            "offer_status": intent, "status_detail": reply,
+            "history": [
+                {"role": row["role"], "text": re.sub(r"https?://\S+", "[ссылка]", row["body"])[:800]}
+                for row in reversed(recent)
+            ],
+        }
+    try:
+        decision = reader.respond(text, context)
+    except PrecheckError:
+        decision = Decision("unclear", "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
+    can_accept = intent == "open"
+    if can_accept:
+        intent = decision.action
+    conn.execute(
+        "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
+        (intent, decision.source, client_event_id),
+    )
+    if can_accept:
         if intent == "decline":
             when = format_moment(later) if later else "вашу запись"
-            reply = f"Хорошо, {person.name}. Запись на {when} остаётся."
+            reply = decision.reply or f"Хорошо, {person.name}. Запись на {when} остаётся."
         elif intent == "agree":
             payment_id, confirmation_url, reply = _agree(
                 store, app, case, business, service, appointment, person, dialogue, slot
             )
         else:
-            reply = (
+            reply = decision.reply or (
                 f"Подойдёт более ранняя запись на {format_moment(slot)}? "
                 "Если хотите перенести запись, напишите «Беру». "
                 "Если удобнее прежнее время — «Не смогу»."
             )
+    elif decision.action == "unclear" and decision.reply and decision.source != "unavailable":
+        # Closed offers can answer questions, but cannot create a payment or reopen the slot.
+        reply = decision.reply
     mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
     _message(conn, dialogue_id, "agent", reply)
     _event(

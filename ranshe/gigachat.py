@@ -107,7 +107,7 @@ class GigaChatCompleter:
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                "max_tokens": 64,
+                "max_tokens": 320,
                 "response_format": {
                     "type": "json_schema",
                     "strict": True,
@@ -117,9 +117,10 @@ class GigaChatCompleter:
                             "action": {
                                 "type": "string",
                                 "enum": ["agree", "decline", "unclear"],
-                            }
+                            },
+                            "reply": {"type": "string"},
                         },
-                        "required": ["action"],
+                        "required": ["action", "reply"],
                         "additionalProperties": False,
                     },
                 },

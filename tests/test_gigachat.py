@@ -28,13 +28,13 @@ def token(value="session"):
     )
 
 
-def completion(action="decline"):
+def completion(action="decline", text="Хорошо, сохраним прежнюю дату."):
     return reply(
         200,
         {
             "choices": [
                 {
-                    "message": {"content": json.dumps({"action": action})},
+                    "message": {"content": json.dumps({"action": action, "reply": text})},
                     "finish_reason": "stop",
                 }
             ]
@@ -58,7 +58,7 @@ class GigaTests(unittest.TestCase):
             payload = json.loads(body)
             self.assertEqual(payload["model"], "GigaChat-2")
             self.assertEqual(
-                payload["response_format"]["schema"]["required"], ["action"]
+                payload["response_format"]["schema"]["required"], ["action", "reply"]
             )
             return completion()
 
@@ -164,7 +164,9 @@ class GigaTests(unittest.TestCase):
         with (
             closing(app.state.store.conn),
             TestClient(app) as client,
-            patch.object(app.state.reader.completer, "_post", side_effect=[token(), completion("unclear")]) as network,
+            patch.object(app.state.reader.completer, "_post", side_effect=[
+                token(), completion("unclear", "Я помогаю с записью. Подойдёт предложенное время?")
+            ]) as network,
         ):
             case = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
             chat = "/chat/" + case["dialogues"][0]["id"]
@@ -181,6 +183,45 @@ class GigaTests(unittest.TestCase):
             self.assertIsNone(case["payment_id"])
             self.assertIn("GigaChat-2", client.get("/admin/cases/" + case["case_id"]).text)
             self.assertEqual(network.call_count, 2)
+
+    def test_questions_get_generated_answers_with_history_even_after_expiry(self):
+        app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"})
+        first = "Аванс за этот приём — 340 рублей."
+        second = "Сам приём длится 30 минут."
+        with (
+            closing(app.state.store.conn), TestClient(app) as client,
+            patch.object(app.state.reader.completer, "_post", side_effect=[
+                token(), completion("unclear", first), completion("unclear", second)
+            ]) as network,
+        ):
+            case = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
+            chat = "/chat/" + case["dialogues"][0]["id"]
+            answer = client.post(chat + "/messages", json={"text": "Какой аванс?"}).json()
+            self.assertEqual(answer["reply"], first)
+            app.state.store.conn.execute("UPDATE cases SET offer_expires_at = '2000-01-01T00:00:00+03:00'")
+            answer = client.post(chat + "/messages", json={"text": "А сколько длится сам приём?"}).json()
+            self.assertEqual(answer["intent"], "expired")
+            self.assertEqual(answer["reply"], second)
+            self.assertIsNone(answer["payment_id"])
+            page = client.get(chat).text
+            self.assertIn(first, page)
+            self.assertIn(second, page)
+            messages = json.loads(network.call_args.args[2])["messages"]
+            prompt = " ".join(message["content"] for message in messages)
+            self.assertIn("Какой аванс?", prompt)
+            self.assertIn("340", prompt)
+            self.assertIn("expired", prompt)
+            self.assertEqual(network.call_count, 3)
+
+    def test_fenced_model_json_preserves_the_answer(self):
+        data = {"action": "unclear", "reply": "Приём длится 30 минут."}
+        envelope = {"choices": [{"finish_reason": "stop", "message": {
+            "content": "```json\n" + json.dumps(data, ensure_ascii=False) + "\n```"
+        }}]}
+        responses = iter([token(), reply(200, envelope)])
+        reader = ReplyReader(GigaChatCompleter("test-key", transport=lambda *args: next(responses)))
+        result = reader.respond("А сколько длится приём?")
+        self.assertEqual((result.action, result.reply), ("unclear", "Приём длится 30 минут."))
 
     def test_old_decline_is_migrated(self):
         db = sqlite3.connect(":memory:")

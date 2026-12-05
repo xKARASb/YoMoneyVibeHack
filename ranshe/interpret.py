@@ -3,6 +3,7 @@
 import base64
 import json
 import re
+from dataclasses import dataclass
 
 from ranshe.errors import PrecheckError
 from ranshe.gigachat import GigaChatCompleter
@@ -13,11 +14,22 @@ _DECLINE = ("не смогу", "не успею", "оставлю свою", "н
 
 def keyword_interpret(text: str) -> str:
     folded = text.casefold().replace("ё", "е")
+    if "?" in folded:
+        return "unclear"
+    if re.search(r"\bне\s+(?:согласен|согласна|беру)\b", folded):
+        return "decline"
     if any(mark in folded for mark in _DECLINE):
         return "decline"
-    if re.search(r"(?<!не\s)беру", folded) or "согласен" in folded or "согласна" in folded:
+    if re.search(r"\b(?:беру|согласен|согласна)\b", folded):
         return "agree"
     return "unclear"
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str
+    source: str
+    reply: str = ""
 
 
 class ReplyReader:
@@ -30,22 +42,38 @@ class ReplyReader:
         return action
 
     def interpret_with_source(self, text: str) -> tuple[str, str]:
+        decision = self.respond(text)
+        return decision.action, decision.source
+
+    def respond(self, text: str, context=None) -> Decision:
         quick = keyword_interpret(text)
         if quick != "unclear" or self.completer is None:
-            return quick, "local"
+            return Decision(quick, "local")
         raw = self.completer.complete(
-            "Разбери ответ клиента о переносе записи. "
-            "Верни только JSON {\"action\": \"decline\" | \"agree\" | \"unclear\"}.",
-            text,
+            "Ты администратор сервиса записи «Раньше». Верни JSON с полями action и reply. "
+            "Определи action по последней реплике: agree — явно принимает предложенное время, "
+            "decline — явно отказывается, unclear — вопрос, условное согласие, приветствие или другая тема. "
+            "В reply ответь клиенту по-русски в одном-трёх предложениях. Отвечай прямо на его вопрос "
+            "по фактам записи. Учитывай переписку и не повторяй приглашение в каждой реплике. "
+            "При нехватке сведений задай один конкретный вопрос. На постороннюю просьбу кратко "
+            "объясни, с чем можешь помочь. Сведения о доступности бери из текущего статуса, "
+            "а не из старых приглашений. Не предлагай закрытое окно, не придумывай цены, даты, "
+            "ссылки или совершённые платежи и переносы. Ты отвечаешь на вопросы, действия выполняет сервер.",
+            json.dumps({"context": context or {}, "message": text}, ensure_ascii=False),
         )
+        raw = raw.strip()
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.IGNORECASE | re.DOTALL)
         try:
-            data = json.loads(raw.strip().strip("`"))
+            data = json.loads(fenced.group(1) if fenced else raw)
             action = data["action"]
+            answer = data.get("reply")
         except (json.JSONDecodeError, KeyError, TypeError):
-            action = "unclear"
+            return Decision("unclear", self.completer.model_name)
         if action not in ("decline", "agree", "unclear"):
-            action = "unclear"
-        return action, self.completer.model_name
+            return Decision("unclear", self.completer.model_name)
+        if not isinstance(answer, str) or len(answer) > 1800 or re.search(r"https?://|www\.", answer, re.I):
+            answer = ""
+        return Decision(action, self.completer.model_name, answer.strip())
 
 
 def build_reader(env) -> ReplyReader:
