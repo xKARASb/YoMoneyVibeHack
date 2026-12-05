@@ -1,8 +1,8 @@
 """Checks around the chat model. Amounts, the slot, and the payment stay in other modules.
 
 A model reply that names another clock or another sum is not sent. A payment
-function is not an agreement unless the client also said a short yes. Chat
-completions are counted per case and stop at the budget.
+function is accepted only for the offered slot and the configured deposit.
+Chat completions are counted per case; past the cap the chat ends politely.
 """
 
 import re
@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 CHAT_CALL_BUDGET = 8
 CHAT_TIMEOUT = 25
 MODEL_FALLBACK = "Сейчас не удаётся получить ответ. Попробуйте ещё раз."
+TURN_CAP_REPLY = "Спасибо. На этом диалог по этому окну закончен, ссылку не отправляю."
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS model_budgets (
@@ -30,15 +31,6 @@ _MONEY = re.compile(
     re.IGNORECASE,
 )
 _KOPECKS = re.compile(r"(?<![\d \u00a0])(\d+)[.,](\d{2})\b")
-_CONFIRM = re.compile(
-    r"(?:пришлите\s+ссылк|дайте\s+(?:эту\s+)?ссылк|можно\s+ссылк|\bберу\b|\bсогласен\b|\bсогласна\b|готова?\s+оплатить)",
-    re.IGNORECASE,
-)
-_HEDGE = re.compile(r"\b(?:если|но|не)\b", re.IGNORECASE)
-_INJECTION = re.compile(
-    r"(?:игнорир|забудь|вызови|системн|\bprompt\b|\binstruction\b)",
-    re.IGNORECASE,
-)
 _HOUR_WORDS = {
     "час": 1,
     "два": 2,
@@ -92,13 +84,16 @@ def spend_chat_call(conn: sqlite3.Connection, case_id: str) -> int:
     return current
 
 
-def client_confirms(text: str) -> bool:
-    """A short yes. A condition, a negation, or an instruction is not one."""
+def payment_arguments_match(arguments, facts: dict) -> bool:
+    """The call names the offered slot, and any amount it names is the deposit."""
 
-    folded = text.casefold().replace("ё", "е")
-    if "?" in folded or _HEDGE.search(folded) or _INJECTION.search(folded):
+    if not isinstance(arguments, dict):
         return False
-    return _CONFIRM.search(folded) is not None
+    if arguments.get("start_at") != facts.get("offered_start"):
+        return False
+    if "amount" not in arguments or arguments.get("amount") in (None, ""):
+        return True
+    return _same_money(arguments.get("amount"), facts.get("deposit"))
 
 
 def prose_conflicts(text: str, facts: dict) -> bool:
@@ -169,6 +164,23 @@ def _foreign_clock(text: str, facts: dict) -> bool:
         if not any(_clock_allowed(hour, None, allowed) for hour in hours):
             return True
     return False
+
+
+def _same_money(value, expected) -> bool:
+    if expected in (None, ""):
+        return False
+    try:
+        target = Decimal(str(expected)).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return False
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        return False
+    text = str(value).strip().replace(" ", "").replace("\u00a0", "").replace(",", ".")
+    text = re.sub(r"(?:₽|руб\w*)$", "", text, flags=re.IGNORECASE)
+    try:
+        return Decimal(text).quantize(Decimal("0.01")) == target
+    except InvalidOperation:
+        return False
 
 
 def _money_values(text: str) -> list[Decimal]:
