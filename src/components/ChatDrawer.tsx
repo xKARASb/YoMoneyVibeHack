@@ -14,6 +14,7 @@ export function ChatDrawer({ dialogue, events, onClose, onMessageSent }: ChatDra
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmationUrl, setConfirmationUrl] = useState<string | null>(null);
 
   const clientEvents = events.filter(
     (e) => e.client_id === dialogue.client_id || e.client_name === dialogue.client_name
@@ -25,7 +26,8 @@ export function ChatDrawer({ dialogue, events, onClose, onMessageSent }: ChatDra
     setSending(true);
     setError(null);
     try {
-      await sendChatMessage(dialogue.id, text.trim());
+      const sent = await sendChatMessage(dialogue.id, text.trim());
+      setConfirmationUrl(sent.confirmation_url || null);
       setText('');
       await onMessageSent();
     } catch (err) {
@@ -53,8 +55,8 @@ export function ChatDrawer({ dialogue, events, onClose, onMessageSent }: ChatDra
             <div className="yk-muted" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 2 }}>
               <span>Канал: {formatChannel(dialogue.channel)}</span>
               <span>·</span>
-              <a href={`/service/chat/${encodeURIComponent(dialogue.id)}`} target="_blank" rel="noreferrer">
-                Открыть нативный чат ↗
+              <a href={`/chat/${encodeURIComponent(dialogue.id)}`} target="_blank" rel="noreferrer">
+                Открыть чат ↗
               </a>
             </div>
           </div>
@@ -116,6 +118,11 @@ export function ChatDrawer({ dialogue, events, onClose, onMessageSent }: ChatDra
             gap: 10,
           }}
         >
+          {confirmationUrl && (
+            <a href={confirmationUrl} target="_blank" rel="noreferrer">
+              Ссылка на оплату ↗
+            </a>
+          )}
           {error && (
             <div style={{ color: 'var(--yk-alert)', fontSize: 13 }}>{error}</div>
           )}

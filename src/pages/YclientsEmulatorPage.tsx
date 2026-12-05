@@ -9,6 +9,7 @@ import {
 } from '../api';
 import { StatusBadge } from '../components/StatusBadge';
 import { formatDateTime, formatTime } from '../utils/format';
+import { formatJson, maskHeaders, redactBody } from '../utils/redact';
 
 interface YclientsEmulatorPageProps {
   search: string;
@@ -25,7 +26,7 @@ export function YclientsEmulatorPage({ search, onNavigate }: YclientsEmulatorPag
   const [error, setError] = useState<string | null>(null);
   const [selectedVisit, setSelectedVisit] = useState<Visit | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const [showLogs, setShowLogs] = useState(false);
+  const [showLogs, setShowLogs] = useState(true);
   const [cancelNotice, setCancelNotice] = useState<{
     client: string;
     service: string;
@@ -49,6 +50,13 @@ export function YclientsEmulatorPage({ search, onNavigate }: YclientsEmulatorPag
 
   useEffect(() => {
     loadFeed();
+  }, [loadFeed]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void loadFeed();
+    }, 1000);
+    return () => window.clearInterval(timer);
   }, [loadFeed]);
 
   function updateQuery(companyId: number, date: string) {
@@ -346,17 +354,18 @@ export function YclientsEmulatorPage({ search, onNavigate }: YclientsEmulatorPag
                     <th>Метод</th>
                     <th>Путь</th>
                     <th>Статус</th>
+                    <th>Заголовки и тело</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.log.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="yk-muted">
+                      <td colSpan={6} className="yk-muted">
                         Запросов пока не зафиксировано
                       </td>
                     </tr>
                   ) : (
-                    data.log.slice(0, 30).map((item) => (
+                    data.log.slice(0, 80).map((item) => (
                       <tr key={item.id}>
                         <td className="mono" style={{ fontSize: 12 }}>
                           {item.at.slice(11, 19)}
@@ -375,6 +384,14 @@ export function YclientsEmulatorPage({ search, onNavigate }: YclientsEmulatorPag
                         </td>
                         <td className="mono" style={{ fontSize: 12 }}>
                           {item.status}
+                        </td>
+                        <td>
+                          <pre className="mono" style={{ whiteSpace: 'pre-wrap', margin: 0, fontSize: 12 }}>
+                            {formatJson(maskHeaders(item.headers || {}))}
+                          </pre>
+                          <pre className="mono" style={{ whiteSpace: 'pre-wrap', margin: '6px 0 0', fontSize: 12 }}>
+                            {formatJson(redactBody(item.body))}
+                          </pre>
                         </td>
                       </tr>
                     ))

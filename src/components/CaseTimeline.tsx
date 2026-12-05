@@ -1,4 +1,5 @@
 import type { Case } from '../api';
+import { isPaidStatus } from '../utils/format';
 
 interface StepItem {
   key: string;
@@ -21,7 +22,7 @@ export function CaseTimeline({ data }: { data: Case }) {
     Boolean(data.winner) ||
     Boolean(data.payment_id);
   const hasPaymentLink = Boolean(data.link) || data.events.some((e) => e.kind === 'payment_link');
-  const isPaid = data.paid === 'succeeded' || data.paid === 'demo_paid';
+  const isPaid = isPaidStatus(data.paid);
   const isFinished =
     data.status === 'rebooked' ||
     data.status === 'won' ||

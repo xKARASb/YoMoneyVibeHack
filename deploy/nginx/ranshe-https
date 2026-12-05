@@ -24,27 +24,38 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 
-    # Journal only. The app keeps /yclients/webhook and /yclients/appointments.
+    # React admin and YCLIENTS journal. Built files live in /var/www/ranshe-admin.
+    # /yclients/webhook and /yclients/appointments stay on the app via location /.
+    location /assets/ {
+        alias /var/www/ranshe-admin/assets/;
+    }
+    location /admin {
+        root /var/www/ranshe-admin;
+        rewrite ^ /index.html break;
+    }
     location = /yclients {
         return 301 /yclients/;
     }
     location = /yclients/ {
+        root /var/www/ranshe-admin;
+        rewrite ^ /index.html break;
+    }
+
+    location /service/ {
         proxy_set_header Host yokassahack.xkarasb.space;
         proxy_set_header Authorization "";
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Prefix /yclients;
+        proxy_read_timeout 75s;
+        proxy_pass http://127.0.0.1:8000/;
+    }
+    location /journal-api/ {
+        proxy_set_header Host yokassahack.xkarasb.space;
+        proxy_set_header Authorization "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_read_timeout 75s;
         proxy_pass http://127.0.0.1:8001/;
-    }
-    location /yclients/journal/ {
-        proxy_set_header Host yokassahack.xkarasb.space;
-        proxy_set_header Authorization "";
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Prefix /yclients;
-        proxy_read_timeout 75s;
-        proxy_pass http://127.0.0.1:8001/journal/;
     }
 
     location / {
