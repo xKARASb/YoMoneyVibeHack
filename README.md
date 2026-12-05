@@ -50,3 +50,26 @@ python3 -m unittest discover -s tests
 Если задать `YOOKASSA_MCP_TOKEN`, сервис вызывает MCP `create_payment` и сверяет сумму через `get_payment`, прежде чем ссылка попадёт в диалог. Тестовый магазин не умеет счета, поэтому инструменты счетов не вызываются. Учебное подтверждение без живой оплаты не называет статус `succeeded`.
 
 `OPENAI_API_KEY` или `LLM_API_KEY` нужен только для неясной фразы клиента. «Не смогу» и «беру» разбираются без модели.
+
+## GigaChat для ответов клиентов
+
+Скопируйте `.env.example` в `.env` в корне проекта. Заполните `GIGACHAT_CLIENT_ID` и `GIGACHAT_CLIENT_SECRET` из кабинета Сбера или передайте готовый Authorization Key через `GIGACHAT_CREDENTIALS`. Системное окружение имеет приоритет над одноимёнными значениями файла. Для общего стенда задайте ключ в закрытых секретах серверного процесса. Локальный `.env` исключён из Git.
+
+Для команды в GitHub Codespaces администратор репозитория добавляет Authorization Key под именем `GIGACHAT_CREDENTIALS` в [Settings → Secrets and variables → Codespaces](https://github.com/xKARASb/YoMoneyVibeHack/settings/secrets/codespaces). Создайте codespace из ветки `feature/gigachat-chat` или остановите и снова запустите уже созданный для этой ветки. Сервер прочитает ключ из окружения.
+
+По умолчанию используются `GigaChat-2` и `GIGACHAT_API_PERS`. Тип проекта можно изменить через `GIGACHAT_SCOPE`, модель через `GIGACHAT_MODEL`. OAuth-токен кешируется. Клиент проверяет TLS и использует публичный [корневой сертификат НУЦ](https://developers.sber.ru/docs/ru/gigachat/certificates). Дополнительный PEM задаётся в `GIGACHAT_CA_BUNDLE`.
+
+Из корня проекта в PowerShell или Bash:
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests
+python -m ranshe.check_gigachat
+python -m uvicorn ranshe.asgi:app --host 127.0.0.1 --port 8000
+```
+
+Команда `ranshe.check_gigachat` отправляет одну синтетическую фразу через тот же обработчик модели, что используется чатом. При корректном ответе выводится `decline`. После запуска сервера откройте `http://127.0.0.1:8000/admin`. В Codespaces откройте порт `8000` во вкладке **Ports** и добавьте `/admin` к адресу. Чтобы проверить полный сценарий, отмените демо-запись и откройте диалог клиента.
+
+Без явного выбора провайдера ключ GigaChat имеет приоритет, затем используются настройки OpenAI, затем локальные правила. `LLM_PROVIDER=openai` и `LLM_PROVIDER=demo` позволяют выбрать режим явно. Даже при подключённом GigaChat однозначные фразы обрабатываются локально. Чтобы проверить именно вызов модели в веб-чате, отправьте «Сегодня у меня другие планы, пожалуйста, сохраните прежнюю дату». Журнал читает сохранённое решение из SQLite и не расходует токены на повторную классификацию.
+
+[Выбор модели](https://developers.sber.ru/docs/ru/gigachat/guides/selecting-a-model) · [OAuth](https://developers.sber.ru/docs/ru/gigachat/api/reference/rest/gigachat-api) · [Структурированный ответ](https://developers.sber.ru/docs/ru/gigachat/guides/structured-output)

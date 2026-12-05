@@ -1,7 +1,9 @@
 """ASGI entry for the one app: python3 -m uvicorn ranshe.asgi:app"""
 
-import os
 
 from ranshe.app import create_app
 
-app = create_app(os.environ.get("RANSHE_DB", "ranshe.sqlite"))
+from ranshe.config import server_env
+
+settings = server_env()
+app = create_app(settings.get("RANSHE_DB", "ranshe.sqlite"), env=settings)
