@@ -40,6 +40,23 @@ def decline():
 
 
 class GigaTests(unittest.TestCase):
+    def test_other_clients_pending_payment_takes_precedence_over_model_decline(self):
+        app = create_app(":memory:", env={"LLM_PROVIDER": "demo"})
+        with closing(app.state.store.conn), TestClient(app) as client:
+            case = client.post("/yclients/appointments/apt-barber-freed/cancel", json={}).json()
+            first, second = case["dialogues"][:2]
+            def say(dialogue, text):
+                return client.post(f"/chat/{dialogue['id']}/messages", json={"text": text}).json()
+
+            payment = say(first, "Беру это время")
+            self.assertTrue(payment["confirmation_url"])
+            app.state.reader = build_reader({"GIGACHAT_CREDENTIALS": "test-key"})
+            with patch.object(app.state.reader.completer, "_post", side_effect=[token(), decline()]):
+                answer = say(second, "да")
+            self.assertEqual(answer["intent"], "payment_in_progress")
+            self.assertIn("другой клиент", answer["reply"])
+            self.assertIsNone(answer["confirmation_url"])
+
     def test_conversation_and_correction_before_requesting_a_link(self):
         app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"})
         with closing(app.state.store.conn), TestClient(app) as client:

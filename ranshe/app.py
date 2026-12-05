@@ -37,6 +37,7 @@ from ranshe.rebook import (
 )
 from ranshe.schedule import default_fixture_path, load_businesses
 from ranshe.story import LATER_THAN, invite_text
+from ranshe.studio import register_studio, matching_requests
 from ranshe.yclients_bridge import build_access
 from ranshe.yclients_webhook import register_yclients_webhook
 from ranshe.yookassa import HACKATHON_URL, build_payments
@@ -205,6 +206,7 @@ def create_app(
             page = _admin_case_html(store, app, case_id)
         return HTMLResponse(page)
 
+    register_studio(app, store, fixture, _cancel)
     register_yclients_webhook(app, store)
     return app
 
@@ -375,7 +377,10 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
             continue
         seen.add(visit["client_id"])
         pool.append(visit)
-    if len(pool) < 3:
+    if business["id"].startswith("payment-demo-studio-"):
+        eligible = matching_requests(conn, business["id"], slot, _moment_now())
+        pool = [visit for visit in pool if visit["client_id"] in eligible]
+    elif len(pool) < 3:
         raise PrecheckError("В пуле должно быть несколько клиентов на один слот.")
     case_id = "case-" + uuid.uuid4().hex[:12]
     conn.execute(
@@ -523,9 +528,20 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     else:
         intent, reply = "open", ""
 
+    payment = conn.execute(
+        "SELECT client_id, status FROM payments WHERE case_id = ?", (case["id"],)
+    ).fetchone()
+    if (intent == "open" and payment and payment["client_id"] != person.id
+            and payment["status"] in {"creating", "pending", "demo-paid"}):
+        intent = "payment_in_progress"
+        reply = (
+            f"Окно на {format_moment(slot)} сейчас оплачивает другой клиент. "
+            "Ваша прежняя запись сохранена."
+        )
+
     reader = app.state.reader
     context = None
-    if reader.completer is not None:
+    if reader.completer is not None and intent != "payment_in_progress":
         # The latest client message is already saved and is sent separately.
         recent = conn.execute(
             "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 20 OFFSET 1",
@@ -533,9 +549,6 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         ).fetchall()
         price = decimal_of(service["price"])
         rate = decimal_of(business["deposit_rate"])
-        payment = conn.execute(
-            "SELECT client_id, status FROM payments WHERE case_id = ?", (case["id"],)
-        ).fetchone()
         context = {
             "business": business["name"], "service": service["name"],
             "specialist": appointment["specialist"], "duration_minutes": service["duration_minutes"],
@@ -553,7 +566,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
             ],
         }
     try:
-        decision = reader.respond(text, context)
+        decision = Decision() if intent == "payment_in_progress" else reader.respond(text, context)
     except PrecheckError:
         decision = Decision(None, "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
     expired_during_reply = intent == "open" and _mark_expired(conn, case)
@@ -602,7 +615,8 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
 
 
 def _check_test_shop(app, case) -> None:
-    if case["business_id"].startswith("payment-demo-") and not app.state.test_payments:
+    if (case["business_id"].startswith("payment-demo-") and not app.state.test_payments
+            and not (case["business_id"].startswith("payment-demo-studio-") and app.state.gateway.mode == "dry-run")):
         raise HTTPException(409, "Для этого диалога требуется тестовый магазин хакатона.")
 
 
@@ -1409,7 +1423,7 @@ def _admin_html(store: Store, test_payments: bool) -> str:
         + "</table>"
         + _refund_section(conn)
     )
-    return _page("Журнал дел", body)
+    return _page("Журнал дел", '<p><a href="/studio">Открыть расписание студии</a></p>' + body)
 
 
 def _refund_section(conn) -> str:
@@ -1560,6 +1574,14 @@ def _chat_html(store: Store, dialogue_id: str) -> str:
         if dialogue["channel"] != "telegram"
         else "У клиента есть Telegram. Здесь видна та же переписка."
     )
+    studio_intro = ""
+    if business["id"].startswith("payment-demo-studio-"):
+        run_id = business["id"].removeprefix("payment-demo-studio-")
+        visit = _booked_visit(conn, business["id"], client["id"])
+        current = format_moment(parse_local(visit["starts_at"])) if visit else "—"
+        studio_intro = (f'<link rel="stylesheet" href="/studio-assets/chat.css">'
+                        f'<a href="/studio/{html.escape(run_id)}">← Расписание студии</a>'
+                        f'<article>Ваша запись · Мужская стрижка<br>{html.escape(current)}</article>')
     body = (
         f"<p><a href=\"/admin/cases/{html.escape(case['id'])}\">Дело</a></p>"
         f"<h1>{html.escape(business['name'])}</h1>"
@@ -1572,4 +1594,4 @@ def _chat_html(store: Store, dialogue_id: str) -> str:
         + "<button type=\"submit\">Отправить</button></form>"
         + confirm
     )
-    return _page(client["name"], body)
+    return _page(client["name"], studio_intro + body)
