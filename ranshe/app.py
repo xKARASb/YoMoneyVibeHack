@@ -23,8 +23,8 @@ from ranshe.constraints import constraints_for_clients, load_constraints, save_c
 from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
-from ranshe.guards import CHAT_CALL_BUDGET, MODEL_FALLBACK, chat_calls, spend_chat_call
-from ranshe.interpret import Decision, build_reader, keyword_interpret
+from ranshe.guards import CHAT_CALL_BUDGET, MODEL_FALLBACK, TURN_CAP_REPLY, chat_calls, spend_chat_call
+from ranshe.interpret import Decision, build_reader
 from ranshe.models import Person
 from ranshe.money import deposit_amount, money_string, rate_label
 from ranshe.rebook import (
@@ -596,8 +596,7 @@ def _prepare_client_message(store: Store, app: FastAPI, dialogue_id: str, text: 
         except PrecheckError:
             decision = Decision(None, "unavailable", MODEL_FALLBACK)
     elif chat_calls(conn, case["id"]) >= CHAT_CALL_BUDGET:
-        action = keyword_interpret(text)
-        decision = Decision(None if action in {"agree", "unclear"} else action, "local")
+        decision = Decision(None, "local", TURN_CAP_REPLY)
     else:
         spend_chat_call(conn, case["id"])
     conn.commit()
