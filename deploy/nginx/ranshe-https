@@ -1,8 +1,8 @@
 server {
     listen 443 ssl default_server;
-    server_name 153.51.170.177;
-    ssl_certificate /etc/letsencrypt/live/ranshe-public/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/ranshe-public/privkey.pem;
+    server_name yokassahack.xkarasb.space;
+    ssl_certificate /etc/letsencrypt/live/yokassahack.xkarasb.space/fullchain.pem; # managed by Certbot
+    ssl_certificate_key /etc/letsencrypt/live/yokassahack.xkarasb.space/privkey.pem; # managed by Certbot
     ssl_protocols TLSv1.2 TLSv1.3;
     server_tokens off;
     client_max_body_size 64k;
@@ -14,10 +14,14 @@ server {
     if ($ranshe_cross_site_write) { return 403; }
 
     # The app is the site. / opens the admin panel. /health stays public.
+    # Host is the public name so chat links use https://yokassahack.xkarasb.space.
     location = / { return 302 /admin; }
     location = /health {
         auth_basic off;
         proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host yokassahack.xkarasb.space;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 
     # Journal only. The app keeps /yclients/webhook and /yclients/appointments.
@@ -25,7 +29,7 @@ server {
         return 301 /yclients/;
     }
     location = /yclients/ {
-        proxy_set_header Host 153.51.170.177;
+        proxy_set_header Host yokassahack.xkarasb.space;
         proxy_set_header Authorization "";
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -34,7 +38,7 @@ server {
         proxy_pass http://127.0.0.1:8001/;
     }
     location /yclients/journal/ {
-        proxy_set_header Host 153.51.170.177;
+        proxy_set_header Host yokassahack.xkarasb.space;
         proxy_set_header Authorization "";
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -44,7 +48,7 @@ server {
     }
 
     location / {
-        proxy_set_header Host 153.51.170.177;
+        proxy_set_header Host yokassahack.xkarasb.space;
         proxy_set_header Authorization "";
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
