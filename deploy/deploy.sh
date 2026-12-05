@@ -14,8 +14,12 @@ fi
 
 cd "$ROOT"
 git fetch origin "$BRANCH"
-git checkout "$BRANCH"
-git pull --ff-only origin "$BRANCH"
+if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    git checkout "$BRANCH"
+    git merge --ff-only FETCH_HEAD
+else
+    git checkout -b "$BRANCH" FETCH_HEAD
+fi
 
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
