@@ -7,7 +7,9 @@ not move the visit.
 
 import contextvars
 import html
+import re
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,10 +19,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ranshe.channels import DeliveryLog, channel_for
 from ranshe.clock import MOSCOW, format_moment, moment_iso
-from ranshe.db import Store, decimal_of, parse_local, seed
+from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
-from ranshe.interpret import build_reader
+from ranshe.interpret import Decision, build_reader
 from ranshe.models import Person
 from ranshe.money import deposit_amount, money_string, rate_label
 from ranshe.rebook import (
@@ -37,7 +39,7 @@ from ranshe.schedule import default_fixture_path, load_businesses
 from ranshe.story import LATER_THAN, invite_text
 from ranshe.yclients_bridge import build_access
 from ranshe.yclients_webhook import register_yclients_webhook
-from ranshe.yookassa import build_payments
+from ranshe.yookassa import HACKATHON_URL, build_payments
 
 _CLOCK: contextvars.ContextVar = contextvars.ContextVar("ranshe_clock", default=None)
 _STATUS = {
@@ -95,6 +97,10 @@ def create_app(
     app.state.reader = build_reader(settings)
     app.state.clock = clock or (lambda: datetime.now(MOSCOW))
     app.state.shop_id = str(settings.get("YOOKASSA_SHOP_ID") or "").strip()
+    app.state.test_payments = bool(
+        settings.get("YOOKASSA_MCP_URL", "").strip() == HACKATHON_URL
+        and settings.get("YOOKASSA_MCP_TOKEN", "").strip() and app.state.shop_id
+    )
     app.state.yclients = build_access(settings)
 
     @app.exception_handler(PrecheckError)
@@ -172,8 +178,26 @@ def create_app(
     @app.get("/admin", response_class=HTMLResponse)
     def admin():
         with store.lock:
-            page = _admin_html(store)
+            page = _admin_html(store, app.state.test_payments)
         return HTMLResponse(page)
+
+    @app.post("/admin/test-payment")
+    def start_test_payment(request: Request):
+        if not app.state.test_payments:
+            raise HTTPException(404)
+        template = load_businesses(fixture, now=app.state.clock())[0]
+        demo_id = "payment-demo-" + uuid.uuid4().hex
+        slot = replace(template.freed, appointment_id=demo_id + "-slot")
+        business = replace(
+            template, id=demo_id, name="Тест оплаты ЮKassa", freed=slot,
+            people=tuple(replace(p, has_telegram=False, phone=None, email="client@example.invalid")
+                         for p in template.people),
+            visits=tuple(replace(v, id=f"{demo_id}-{v.id}") for v in template.visits),
+        )
+        with store.lock, store.conn:
+            insert_businesses(store.conn, (business,))
+            case = _cancel(store, app, slot.appointment_id, str(request.base_url))
+        return RedirectResponse("/chat/" + case["dialogues"][0]["id"], status_code=303)
 
     @app.get("/admin/cases/{case_id}", response_class=HTMLResponse)
     def admin_case(case_id: str):
@@ -317,7 +341,7 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     amount = deposit_amount(price, rate)
     slot = parse_local(appointment["starts_at"])
     horizon = slot + LATER_THAN
-    if app.state.yclients is not None:
+    if app.state.yclients is not None and not business["id"].startswith("payment-demo-"):
         visits = app.state.yclients.pool_visits(conn, business["id"], appointment_id, slot)
     else:
         visits = conn.execute(
@@ -443,6 +467,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     if dialogue is None:
         raise HTTPException(404, "Диалог не найден.")
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (dialogue["case_id"],)).fetchone()
+    _check_test_shop(app, case)
     business = conn.execute("SELECT * FROM businesses WHERE id = ?", (case["business_id"],)).fetchone()
     client = conn.execute(
         "SELECT * FROM clients WHERE business_id = ? AND id = ?",
@@ -491,23 +516,63 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     elif appointment["status"] != "cancelled":
         reply = _slot_gone_text(person.name, slot, later)
         intent = "slot_gone"
-    elif _deadline_passed(case):
+    elif case["status"] == "expired" or _deadline_passed(case):
         _mark_expired(conn, case)
         reply = _silence_reply(person.name, slot, later)
         intent = "expired"
     else:
-        intent = app.state.reader.interpret(text)
-        conn.execute("UPDATE events SET reply_intent = ? WHERE id = ?", (intent, client_event_id))
+        intent, reply = "open", ""
+
+    reader = app.state.reader
+    context = None
+    if reader.completer is not None:
+        # The latest client message is already saved and is sent separately.
+        recent = conn.execute(
+            "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 6 OFFSET 1",
+            (dialogue_id,),
+        ).fetchall()
+        price = decimal_of(service["price"])
+        rate = decimal_of(business["deposit_rate"])
+        context = {
+            "business": business["name"], "service": service["name"],
+            "specialist": appointment["specialist"], "duration_minutes": service["duration_minutes"],
+            "price": money_string(price), "deposit": money_string(deposit_amount(price, rate)),
+            "currency": service["currency"], "deposit_rate": rate_label(rate),
+            "offered_time": format_moment(slot), "current_time_of_visit": format_moment(later) if later else None,
+            "offer_status": intent, "status_detail": reply,
+            "history": [
+                {"role": row["role"], "text": re.sub(r"https?://\S+", "[ссылка]", row["body"])[:800]}
+                for row in reversed(recent)
+            ],
+        }
+    try:
+        decision = reader.respond(text, context)
+    except PrecheckError:
+        decision = Decision("unclear", "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
+    can_accept = intent == "open"
+    if can_accept:
+        intent = decision.action
+    conn.execute(
+        "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
+        (intent, decision.source, client_event_id),
+    )
+    if can_accept:
         if intent == "decline":
             when = format_moment(later) if later else "вашу запись"
-            reply = f"Хорошо, {person.name}. Запись на {when} остаётся."
+            reply = decision.reply or f"Хорошо, {person.name}. Запись на {when} остаётся."
         elif intent == "agree":
             payment_id, confirmation_url, reply = _agree(
                 store, app, case, business, service, appointment, person, dialogue, slot
             )
         else:
-            conn.commit()
-            raise PrecheckError(f"Ответ {person.name} не разобран. Платёж не создаётся.")
+            reply = decision.reply or (
+                f"Подойдёт более ранняя запись на {format_moment(slot)}? "
+                "Если хотите перенести запись, напишите «Беру». "
+                "Если удобнее прежнее время — «Не смогу»."
+            )
+    elif decision.action == "unclear" and decision.reply and decision.source != "unavailable":
+        # Closed offers can answer questions, but cannot create a payment or reopen the slot.
+        reply = decision.reply
     mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
     _message(conn, dialogue_id, "agent", reply)
     _event(
@@ -528,6 +593,11 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         "payment_id": payment_id,
         "confirmation_url": confirmation_url,
     }
+
+
+def _check_test_shop(app, case) -> None:
+    if case["business_id"].startswith("payment-demo-") and not app.state.test_payments:
+        raise HTTPException(409, "Для этого диалога требуется тестовый магазин хакатона.")
 
 
 def _agree(store, app, case, business, service, appointment, person, dialogue, slot) -> tuple[str | None, str | None, str]:
@@ -677,6 +747,7 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
     if payment is None:
         raise HTTPException(404, "Платёж не найден.")
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (payment["case_id"],)).fetchone()
+    _check_test_shop(app, case)
     if payment["status"] == "demo-paid" and case["winner_client_id"] == payment["client_id"]:
         return _case_payload(store, app, case["id"])
     if (
@@ -741,7 +812,7 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
     ):
         _finish_refund(store, app, case, business, payment, person, REASON_MOVE)
         return _case_payload(store, app, case["id"])
-    if app.state.yclients is not None:
+    if app.state.yclients is not None and not business["id"].startswith("payment-demo-"):
         try:
             app.state.yclients.move_visit(
                 business_id=business["id"],
@@ -1248,13 +1319,15 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
                 "channel": event["channel"],
                 "mode": event["mode"],
                 "text": event["body"],
+                "reply_intent": event["reply_intent"],
+                "reply_source": event["reply_source"],
             }
             for event in events
         ],
     }
 
 
-def _admin_html(store: Store) -> str:
+def _admin_html(store: Store, test_payments: bool) -> str:
     conn = store.conn
     cases = conn.execute(
         """
@@ -1308,8 +1381,13 @@ def _admin_html(store: Store) -> str:
             f"<td>{button}</td>"
             "</tr>"
         )
+    test_form = (
+        '<form method="post" action="/admin/test-payment">'
+        '<button type="submit">Начать тест оплаты</button></form>'
+        if test_payments else ""
+    )
     body = (
-        "<h1>Журнал дел</h1>"
+        f"<h1>Журнал дел</h1>{test_form}"
         "<p class=\"note\">Синтетический YCLIENTS. Отмена слота открывает дело и пишет всем из пула.</p>"
         "<h2>Слоты</h2>"
         "<table><tr><th>Бизнес</th><th>Клиент</th><th>Начало</th><th>Статус</th><th></th></tr>"
@@ -1371,13 +1449,20 @@ def _admin_case_html(store: Store, app: FastAPI, case_id: str) -> str:
     events = []
     for event in payload["events"]:
         who = event["client_name"] or ""
+        decision = ""
+        if event["reply_intent"]:
+            source = event["reply_source"]
+            if source == "local":
+                source = "Локальные правила"
+            label = " → ".join(filter(None, (source, event["reply_intent"])))
+            decision = f'<br><small>{html.escape(label)}</small>'
         events.append(
             "<tr>"
             f"<td>{html.escape(event['kind'])}</td>"
             f"<td>{html.escape(who)}</td>"
             f"<td>{html.escape(event['channel'] or '')}</td>"
             f"<td>{html.escape(event['mode'] or '')}</td>"
-            f"<td>{_esc(event['text'])}</td>"
+            f"<td>{_esc(event['text'])}{decision}</td>"
             "</tr>"
         )
     chats = []
@@ -1454,6 +1539,8 @@ def _chat_html(store: Store, dialogue_id: str) -> str:
             )
         else:
             confirm = (
+                f'<p><a href="{html.escape(payment["confirmation_url"])}" target="_blank" '
+                'rel="noopener noreferrer">Перейти к оплате в ЮKassa</a></p>'
                 f"<form method=\"post\" action=\"/payments/{html.escape(payment['id'])}/confirm\">"
                 "<button type=\"submit\">Проверить оплату</button></form>"
                 "<p class=\"note\">Пока оплата не прошла, слот не занимаем.</p>"

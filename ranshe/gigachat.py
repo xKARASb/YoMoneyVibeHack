@@ -107,7 +107,7 @@ class GigaChatCompleter:
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                "max_tokens": 64,
+                "max_tokens": 320,
                 "response_format": {
                     "type": "json_schema",
                     "strict": True,
@@ -117,15 +117,41 @@ class GigaChatCompleter:
                             "action": {
                                 "type": "string",
                                 "enum": ["agree", "decline", "unclear"],
-                            }
+                            },
+                            "reply": {"type": "string"},
                         },
-                        "required": ["action"],
+                        "required": ["action", "reply"],
                         "additionalProperties": False,
                     },
                 },
             },
             ensure_ascii=False,
         ).encode()
+        content = self._generate(body)
+        if content is None:
+            return '{"action":"unclear"}'
+        if content:
+            return content
+
+        # Some completions stop with no text under constrained JSON generation.
+        # Retry the same classification; ReplyReader validates the returned JSON.
+        text_request = {
+            "model": self.model_name,
+            "max_tokens": 240,
+            "messages": [
+                {"role": "system", "content": system + ' Формат ответа: {"action":"...", "reply":"..."}. '
+                 'Просьба сохранить прежнюю запись означает decline. Верни только JSON.'},
+                {"role": "user", "content": user},
+            ],
+        }
+        answer = self._generate(json.dumps(text_request, ensure_ascii=False).encode())
+        if not answer:
+            raise PrecheckError("GigaChat вернул пустой ответ.")
+        if answer.startswith(("{", "```")):
+            return answer
+        return json.dumps({"action": "unclear", "reply": answer}, ensure_ascii=False)
+
+    def _generate(self, body: bytes) -> str | None:
         rejected = None
         for attempt in range(2):
             token = self._access_token(rejected)
@@ -149,12 +175,12 @@ class GigaChatCompleter:
             try:
                 choice = json.loads(response.body)["choices"][0]
                 if choice.get("finish_reason", "stop") != "stop":
-                    return '{"action":"unclear"}'
+                    return None
                 content = choice["message"]["content"]
-                if not isinstance(content, str) or not content.strip():
+                if not isinstance(content, str):
                     raise ValueError()
             except (ValueError, KeyError, IndexError, TypeError):
                 raise PrecheckError(
                     "GigaChat вернул ответ без текста решения."
                 ) from None
-            return content
+            return content.strip()

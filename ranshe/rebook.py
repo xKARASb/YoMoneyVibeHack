@@ -130,7 +130,7 @@ def review_reason(message: str) -> str:
     folded = clean.casefold()
     if "receipt" in folded and "invalid_request" in folded:
         return (
-            "ЮKassa отказала в платеже: чек обязателен, а у MCP нет поля чека. "
+            "ЮKassa отклонила платёж без данных для чека. "
             "Ссылка не отправлена, слот не занят. "
             f"Касса: {clean}"
         )

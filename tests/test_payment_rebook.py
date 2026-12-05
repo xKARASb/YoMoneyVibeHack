@@ -109,6 +109,41 @@ def appointments(client):
 
 
 class ReconcileDecisionTest(unittest.TestCase):
+    def test_web_payment_demo_uses_separate_slots_and_one_pending_link(self):
+        app, db_path = open_app(env={
+            "YOOKASSA_MCP_URL": "https://mcp.yookassa.ru/hackathon",
+            "YOOKASSA_MCP_TOKEN": "test-token", "YOOKASSA_SHOP_ID": SHOP,
+        }, clock=Clock(NOW))
+        self.addCleanup(os.remove, db_path)
+        self.addCleanup(app.state.store.conn.close)
+        app.state.gateway = Scripted(status="pending", amount=Decimal("340"), shop=SHOP)
+        app.state.yclients = object()  # Test cases never touch the external schedule.
+        with TestClient(app) as client:
+            self.assertIn("Начать тест оплаты", client.get("/admin").text)
+            first, second = (client.post("/admin/test-payment", follow_redirects=False)
+                             for _ in range(2))
+            self.assertEqual(first.status_code, 303)
+            chat = first.headers["location"]
+            self.assertNotEqual(chat, second.headers["location"])
+            message = client.post(chat + "/messages", json={"text": "Беру это время"}).json()
+            self.assertEqual(message["confirmation_url"], LINK)
+            self.assertIn(f'href="{LINK}"', client.get(chat).text)
+            again = client.post(chat + "/messages", json={"text": "Беру это время"}).json()
+            self.assertEqual(again["payment_id"], message["payment_id"])
+            confirm = "/payments/" + message["payment_id"] + "/confirm"
+            self.assertEqual(client.post(confirm, json={}).json()["paid"], "pending")
+            app.state.gateway.status = "succeeded"
+            self.assertEqual(client.post(confirm, json={}).json()["status"], "rebooked")
+            self.assertEqual(appointments(client)["apt-clinic-freed"]["status"], "booked")
+
+    def test_payment_demo_requires_hackathon_configuration(self):
+        app, db_path = open_app(env={"YOOKASSA_MCP_TOKEN": "fake"})
+        self.addCleanup(os.remove, db_path)
+        self.addCleanup(app.state.store.conn.close)
+        with TestClient(app) as client:
+            self.assertNotIn("Начать тест оплаты", client.get("/admin").text)
+            self.assertEqual(client.post("/admin/test-payment").status_code, 404)
+
     def test_pending_waits_and_only_succeeded_rebooks(self):
         common = dict(
             amount=Decimal("340.00"),
