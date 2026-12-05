@@ -23,6 +23,7 @@ from ranshe.constraints import constraints_for_clients, load_constraints, save_c
 from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
+from ranshe.facts import load_local_visits
 from ranshe.guards import CHAT_CALL_BUDGET, MODEL_FALLBACK, TURN_CAP_REPLY, chat_calls, spend_chat_call
 from ranshe.interpret import Decision, build_reader
 from ranshe.models import Person
@@ -355,17 +356,7 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     if app.state.yclients is not None and not business["id"].startswith("payment-demo-"):
         visits = app.state.yclients.pool_visits(conn, business["id"], appointment_id, slot)
     else:
-        visits = conn.execute(
-            """
-            SELECT a.client_id, a.service_id, a.starts_at,
-                   c.name, c.has_telegram, c.phone, c.email
-            FROM appointments a
-            JOIN clients c ON c.business_id = a.business_id AND c.id = a.client_id
-            WHERE a.business_id = ? AND a.status = 'booked' AND a.id != ?
-            ORDER BY a.starts_at, a.client_id
-            """,
-            (business["id"], appointment_id),
-        ).fetchall()
+        visits = load_local_visits(conn, business["id"], appointment_id, slot)
     pool = []
     excluded = []
     seen: set[str] = set()

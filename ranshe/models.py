@@ -1,6 +1,6 @@
 """Schedule and dialogue objects. The schedule source is synthetic YCLIENTS."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 
@@ -21,13 +21,24 @@ class Step:
 
 
 @dataclass(frozen=True)
+class ClientFacts:
+    """What we know about a client before this cancellation. Empty means unknown."""
+
+    time_not_before: str | None = None
+    time_not_after: str | None = None
+    preference: str = ""
+    past_reply: str = ""
+
+
+@dataclass(frozen=True)
 class Person:
     id: str
     name: str
     has_telegram: bool
     phone: str | None
     email: str | None
-    script: tuple[Step, ...]
+    script: tuple[Step, ...] = ()
+    facts: ClientFacts = field(default_factory=ClientFacts)
 
 
 @dataclass(frozen=True)
@@ -36,6 +47,7 @@ class Visit:
     client_id: str
     service_id: str
     starts_at: datetime
+    prepaid: bool = False
 
 
 @dataclass(frozen=True)

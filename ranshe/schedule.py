@@ -8,11 +8,13 @@ from pathlib import Path
 
 from ranshe.clock import MOSCOW
 from ranshe.errors import PrecheckError
-from ranshe.models import Business, FreedSlot, Person, Service, Step, Visit
+from ranshe.facts import PAST_REPLIES
+from ranshe.models import Business, ClientFacts, FreedSlot, Person, Service, Step, Visit
 from ranshe.money import deposit_amount
 
 _PRICE = re.compile(r"\d+\.\d{2}")
 _RATE = re.compile(r"0\.\d+")
+_CLOCK = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 def default_fixture_path() -> Path:
@@ -111,6 +113,7 @@ def _person(raw: dict) -> Person:
         phone=_text(phone, "person.phone") if phone else None,
         email=_text(email, "person.email") if email else None,
         script=_script(raw["script"]),
+        facts=_facts(raw.get("facts"), raw["id"]),
     )
 
 
@@ -140,12 +143,61 @@ def _visit(raw: dict, now: datetime, known: set[str], primary_service: str) -> V
     service_id = _text(raw["service_id"], "visit.service_id")
     if service_id != primary_service and not service_id.startswith("svc-"):
         raise PrecheckError("Неизвестная услуга визита.")
+    starts = now + timedelta(days=offset)
+    clock = raw.get("clock")
+    if clock is not None:
+        if not isinstance(clock, str) or not _CLOCK.fullmatch(clock):
+            raise PrecheckError("clock визита — время ЧЧ:ММ.")
+        hour, minute = (int(part) for part in clock.split(":"))
+        starts = starts.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    prepaid = raw.get("prepaid", False)
+    if not isinstance(prepaid, bool):
+        raise PrecheckError("prepaid визита — true или false.")
     return Visit(
         id=_text(raw["id"], "visit.id"),
         client_id=raw["client_id"],
         service_id=service_id,
-        starts_at=now + timedelta(days=offset),
+        starts_at=starts,
+        prepaid=prepaid,
     )
+
+
+def _facts(raw, person_id: str) -> ClientFacts:
+    if raw is None:
+        return ClientFacts()
+    if not isinstance(raw, dict):
+        raise PrecheckError(f"facts клиента {person_id} должны быть объектом.")
+    unknown = set(raw) - {"time_not_before", "time_not_after", "preference", "past_reply"}
+    if unknown:
+        raise PrecheckError(f"В facts клиента {person_id} лишние поля: {', '.join(sorted(unknown))}.")
+    before = _optional_clock(raw.get("time_not_before"), f"{person_id}.time_not_before")
+    after = _optional_clock(raw.get("time_not_after"), f"{person_id}.time_not_after")
+    if before and after and before > after:
+        raise PrecheckError(f"Окно клиента {person_id} начинается позже, чем заканчивается.")
+    preference = raw.get("preference") or ""
+    if preference:
+        preference = _text(preference, f"{person_id}.preference")
+    past = raw.get("past_reply") or ""
+    if not isinstance(past, str) or past not in PAST_REPLIES:
+        raise PrecheckError(
+            f"past_reply клиента {person_id} — пусто или один из: "
+            + ", ".join(sorted(item for item in PAST_REPLIES if item))
+            + "."
+        )
+    return ClientFacts(
+        time_not_before=before,
+        time_not_after=after,
+        preference=preference,
+        past_reply=past,
+    )
+
+
+def _optional_clock(value, label: str) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not _CLOCK.fullmatch(value):
+        raise PrecheckError(f"{label} — время ЧЧ:ММ или пусто.")
+    return value
 
 
 def _require(obj: dict, keys: tuple[str, ...], label: str) -> None:

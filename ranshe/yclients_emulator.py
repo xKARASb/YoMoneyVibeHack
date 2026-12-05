@@ -32,6 +32,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from ranshe.clock import MOSCOW, moment_iso
+from ranshe.facts import comment_of
 from ranshe.schedule import default_fixture_path, load_businesses
 
 DEMO_PARTNER = "emulator-partner"
@@ -93,7 +94,11 @@ CREATE TABLE IF NOT EXISTS clients (
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
     email TEXT NOT NULL,
-    comment TEXT NOT NULL DEFAULT ''
+    comment TEXT NOT NULL DEFAULT '',
+    time_not_before TEXT NOT NULL DEFAULT '',
+    time_not_after TEXT NOT NULL DEFAULT '',
+    preference TEXT NOT NULL DEFAULT '',
+    past_reply TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS records (
     id INTEGER PRIMARY KEY,
@@ -106,6 +111,7 @@ CREATE TABLE IF NOT EXISTS records (
     comment TEXT NOT NULL DEFAULT '',
     api_id TEXT NOT NULL DEFAULT '',
     attendance INTEGER NOT NULL DEFAULT 0,
+    prepaid INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     changed_at TEXT NOT NULL
@@ -510,14 +516,25 @@ def _seed(conn, businesses, moment: datetime, webhook_url: str) -> None:
         for index, person in enumerate(business.people):
             client_id = origin + index
             client_ids[person.id] = client_id
+            facts = person.facts
             conn.execute(
-                "INSERT INTO clients (id, company_id, name, phone, email) VALUES (?, ?, ?, ?, ?)",
+                """
+                INSERT INTO clients (
+                    id, company_id, name, phone, email, comment,
+                    time_not_before, time_not_after, preference, past_reply
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     client_id,
                     company_id,
                     person.name,
                     _digits(person.phone) or f"7900{client_id:07d}",
                     person.email or "",
+                    comment_of(facts.time_not_before, facts.time_not_after, facts.preference),
+                    facts.time_not_before or "",
+                    facts.time_not_after or "",
+                    facts.preference,
+                    facts.past_reply,
                 ),
             )
         primary = business.service.id
@@ -550,6 +567,7 @@ def _seed(conn, businesses, moment: datetime, webhook_url: str) -> None:
                 starts_at=moment_iso(visit.starts_at),
                 seance_length=length,
                 api_id=visit.id,
+                prepaid=1 if visit.prepaid else 0,
                 stamp=stamp,
             )
         flags = {name: 0 for name in HOOK_FLAGS}
@@ -572,8 +590,8 @@ def _insert_seed_record(conn, **fields) -> None:
         """
         INSERT INTO records (
             id, company_id, staff_id, client_id, service_id, starts_at, seance_length,
-            api_id, created_at, changed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            api_id, prepaid, created_at, changed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             fields["record_id"],
@@ -584,6 +602,7 @@ def _insert_seed_record(conn, **fields) -> None:
             fields["starts_at"],
             fields["seance_length"],
             fields["api_id"],
+            int(fields.get("prepaid") or 0),
             fields["stamp"],
             fields["stamp"],
         ),
@@ -787,8 +806,17 @@ def _client_body(row) -> dict:
         "balance": 0,
         "visits": 0,
         "last_change_date": moment_iso(datetime.now(MOSCOW)),
-        "custom_fields": [],
+        "custom_fields": _custom_fields(row),
     }
+
+
+def _custom_fields(row) -> list[dict]:
+    fields = []
+    for code in ("time_not_before", "time_not_after", "preference", "past_reply"):
+        value = row[code] if code in row.keys() else ""
+        if isinstance(value, str) and value.strip():
+            fields.append({"code": code, "title": code, "value": value.strip()})
+    return fields
 
 
 def _select_records(conn, company_id: int, params):
@@ -870,7 +898,8 @@ def _record_body(app: FastAPI, row) -> dict:
             "success_visits_count": 0,
             "fail_visits_count": 0,
             "discount": 0,
-            "custom_fields": [],
+            "comment": client["comment"],
+            "custom_fields": _custom_fields(client),
         },
         "clients_count": 1,
         "date": starts.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M:%S"),
@@ -895,9 +924,9 @@ def _record_body(app: FastAPI, row) -> dict:
         "visit_id": row["id"],
         "created_user_id": 0,
         "deleted": bool(row["deleted"]),
-        "paid_full": 0,
-        "prepaid": False,
-        "prepaid_confirmed": False,
+        "paid_full": 1 if row["prepaid"] else 0,
+        "prepaid": bool(row["prepaid"]),
+        "prepaid_confirmed": bool(row["prepaid"]),
         "last_change_date": row["changed_at"],
         "custom_color": "",
         "custom_font_color": "",
