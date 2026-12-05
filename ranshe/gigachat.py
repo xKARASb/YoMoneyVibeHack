@@ -133,24 +133,22 @@ class GigaChatCompleter:
         if content:
             return content
 
-        # The API can return HTTP 200 and finish_reason=stop with empty text
-        # for a structured response. A text-only retry cannot authorize payment.
+        # Some completions stop with no text under constrained JSON generation.
+        # Retry the same classification; ReplyReader validates the returned JSON.
         text_request = {
             "model": self.model_name,
             "max_tokens": 240,
             "messages": [
-                {"role": "system", "content": (
-                    "Ты администратор сервиса записи. Коротко ответь по-русски на последнее сообщение "
-                    "клиента обычным текстом, используя факты о приёме, статус окна и историю диалога. "
-                    "Отвечай на заданный вопрос. Не предлагай закрытое окно, не добавляй ссылок, "
-                    "не обещай оплату или перенос. Если сведений мало, задай уточняющий вопрос."
-                )},
+                {"role": "system", "content": system + ' Формат ответа: {"action":"...", "reply":"..."}. '
+                 'Просьба сохранить прежнюю запись означает decline. Верни только JSON.'},
                 {"role": "user", "content": user},
             ],
         }
         answer = self._generate(json.dumps(text_request, ensure_ascii=False).encode())
         if not answer:
             raise PrecheckError("GigaChat вернул пустой ответ.")
+        if answer.startswith(("{", "```")):
+            return answer
         return json.dumps({"action": "unclear", "reply": answer}, ensure_ascii=False)
 
     def _generate(self, body: bytes) -> str | None:

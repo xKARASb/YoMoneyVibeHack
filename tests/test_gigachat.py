@@ -239,6 +239,12 @@ class GigaTests(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertNotIn("response_format", requests[1])
 
+    def test_empty_structured_completion_can_recover_a_classified_reply(self):
+        empty = reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
+        responses = iter([token(), empty, completion("agree", "Вам подходит новое время.")])
+        reader = ReplyReader(GigaChatCompleter("test-key", transport=lambda *args: next(responses)))
+        self.assertEqual(reader.respond("Перенесите меня на предложенное время").action, "agree")
+
     def test_old_decline_is_migrated(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)

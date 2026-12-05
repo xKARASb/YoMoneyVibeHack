@@ -149,6 +149,11 @@ def seed(conn: sqlite3.Connection, businesses: tuple[Business, ...]) -> None:
     count = conn.execute("SELECT COUNT(*) AS n FROM businesses").fetchone()["n"]
     if count:
         return
+    with conn:
+        insert_businesses(conn, businesses)
+
+
+def insert_businesses(conn: sqlite3.Connection, businesses: tuple[Business, ...]) -> None:
     for business in businesses:
         conn.execute(
             "INSERT INTO businesses (id, kind, name, city, deposit_rate) VALUES (?, ?, ?, ?, ?)",
@@ -221,7 +226,6 @@ def seed(conn: sqlite3.Connection, businesses: tuple[Business, ...]) -> None:
                     moment_iso(visit.starts_at),
                 ),
             )
-    conn.commit()
 
 
 def parse_local(value: str) -> datetime:

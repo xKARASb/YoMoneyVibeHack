@@ -9,6 +9,7 @@ import contextvars
 import html
 import re
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,7 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ranshe.channels import DeliveryLog, channel_for
 from ranshe.clock import MOSCOW, format_moment, moment_iso
-from ranshe.db import Store, decimal_of, parse_local, seed
+from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
 from ranshe.interpret import Decision, build_reader
@@ -38,7 +39,7 @@ from ranshe.schedule import default_fixture_path, load_businesses
 from ranshe.story import LATER_THAN, invite_text
 from ranshe.yclients_bridge import build_access
 from ranshe.yclients_webhook import register_yclients_webhook
-from ranshe.yookassa import build_payments
+from ranshe.yookassa import HACKATHON_URL, build_payments
 
 _CLOCK: contextvars.ContextVar = contextvars.ContextVar("ranshe_clock", default=None)
 _STATUS = {
@@ -96,6 +97,10 @@ def create_app(
     app.state.reader = build_reader(settings)
     app.state.clock = clock or (lambda: datetime.now(MOSCOW))
     app.state.shop_id = str(settings.get("YOOKASSA_SHOP_ID") or "").strip()
+    app.state.test_payments = bool(
+        settings.get("YOOKASSA_MCP_URL", "").strip() == HACKATHON_URL
+        and settings.get("YOOKASSA_MCP_TOKEN", "").strip() and app.state.shop_id
+    )
     app.state.yclients = build_access(settings)
 
     @app.exception_handler(PrecheckError)
@@ -173,8 +178,26 @@ def create_app(
     @app.get("/admin", response_class=HTMLResponse)
     def admin():
         with store.lock:
-            page = _admin_html(store)
+            page = _admin_html(store, app.state.test_payments)
         return HTMLResponse(page)
+
+    @app.post("/admin/test-payment")
+    def start_test_payment(request: Request):
+        if not app.state.test_payments:
+            raise HTTPException(404)
+        template = load_businesses(fixture, now=app.state.clock())[0]
+        demo_id = "payment-demo-" + uuid.uuid4().hex
+        slot = replace(template.freed, appointment_id=demo_id + "-slot")
+        business = replace(
+            template, id=demo_id, name="Тест оплаты ЮKassa", freed=slot,
+            people=tuple(replace(p, has_telegram=False, phone=None, email="client@example.invalid")
+                         for p in template.people),
+            visits=tuple(replace(v, id=f"{demo_id}-{v.id}") for v in template.visits),
+        )
+        with store.lock, store.conn:
+            insert_businesses(store.conn, (business,))
+            case = _cancel(store, app, slot.appointment_id, str(request.base_url))
+        return RedirectResponse("/chat/" + case["dialogues"][0]["id"], status_code=303)
 
     @app.get("/admin/cases/{case_id}", response_class=HTMLResponse)
     def admin_case(case_id: str):
@@ -318,7 +341,7 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     amount = deposit_amount(price, rate)
     slot = parse_local(appointment["starts_at"])
     horizon = slot + LATER_THAN
-    if app.state.yclients is not None:
+    if app.state.yclients is not None and not business["id"].startswith("payment-demo-"):
         visits = app.state.yclients.pool_visits(conn, business["id"], appointment_id, slot)
     else:
         visits = conn.execute(
@@ -444,6 +467,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     if dialogue is None:
         raise HTTPException(404, "Диалог не найден.")
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (dialogue["case_id"],)).fetchone()
+    _check_test_shop(app, case)
     business = conn.execute("SELECT * FROM businesses WHERE id = ?", (case["business_id"],)).fetchone()
     client = conn.execute(
         "SELECT * FROM clients WHERE business_id = ? AND id = ?",
@@ -569,6 +593,11 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         "payment_id": payment_id,
         "confirmation_url": confirmation_url,
     }
+
+
+def _check_test_shop(app, case) -> None:
+    if case["business_id"].startswith("payment-demo-") and not app.state.test_payments:
+        raise HTTPException(409, "Для этого диалога требуется тестовый магазин хакатона.")
 
 
 def _agree(store, app, case, business, service, appointment, person, dialogue, slot) -> tuple[str | None, str | None, str]:
@@ -718,6 +747,7 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
     if payment is None:
         raise HTTPException(404, "Платёж не найден.")
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (payment["case_id"],)).fetchone()
+    _check_test_shop(app, case)
     if payment["status"] == "demo-paid" and case["winner_client_id"] == payment["client_id"]:
         return _case_payload(store, app, case["id"])
     if (
@@ -782,7 +812,7 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
     ):
         _finish_refund(store, app, case, business, payment, person, REASON_MOVE)
         return _case_payload(store, app, case["id"])
-    if app.state.yclients is not None:
+    if app.state.yclients is not None and not business["id"].startswith("payment-demo-"):
         try:
             app.state.yclients.move_visit(
                 business_id=business["id"],
@@ -1297,7 +1327,7 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
     }
 
 
-def _admin_html(store: Store) -> str:
+def _admin_html(store: Store, test_payments: bool) -> str:
     conn = store.conn
     cases = conn.execute(
         """
@@ -1351,8 +1381,13 @@ def _admin_html(store: Store) -> str:
             f"<td>{button}</td>"
             "</tr>"
         )
+    test_form = (
+        '<form method="post" action="/admin/test-payment">'
+        '<button type="submit">Начать тест оплаты</button></form>'
+        if test_payments else ""
+    )
     body = (
-        "<h1>Журнал дел</h1>"
+        f"<h1>Журнал дел</h1>{test_form}"
         "<p class=\"note\">Синтетический YCLIENTS. Отмена слота открывает дело и пишет всем из пула.</p>"
         "<h2>Слоты</h2>"
         "<table><tr><th>Бизнес</th><th>Клиент</th><th>Начало</th><th>Статус</th><th></th></tr>"
@@ -1504,6 +1539,8 @@ def _chat_html(store: Store, dialogue_id: str) -> str:
             )
         else:
             confirm = (
+                f'<p><a href="{html.escape(payment["confirmation_url"])}" target="_blank" '
+                'rel="noopener noreferrer">Перейти к оплате в ЮKassa</a></p>'
                 f"<form method=\"post\" action=\"/payments/{html.escape(payment['id'])}/confirm\">"
                 "<button type=\"submit\">Проверить оплату</button></form>"
                 "<p class=\"note\">Пока оплата не прошла, слот не занимаем.</p>"

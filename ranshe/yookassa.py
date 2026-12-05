@@ -1,8 +1,7 @@
 """Deposit payment through the YooKassa MCP server.
 
-The test shop does not support invoice tools. This client calls only
-create_payment and get_payment. The tool schema has no receipt field, so
-this client never sends one. create_payment returns pending and a
+This client uses create_payment and get_payment for deposits in a shop
+configured to accept payments without receipts. create_payment returns pending and a
 confirmation URL; that is not a captured payment. A later read uses
 get_payment. The visit moves only when that read says succeeded.
 The token is YOOKASSA_MCP_TOKEN. The shop is YOOKASSA_SHOP_ID.
@@ -18,6 +17,7 @@ from urllib.parse import urlparse
 from ranshe.errors import PrecheckError
 from ranshe.money import deposit_amount, money_string, rate_label
 
+HACKATHON_URL = "https://mcp.yookassa.ru/hackathon"
 _LINK_STATUSES = {"pending", "waiting_for_capture"}
 _READ_STATUSES = _LINK_STATUSES | {"succeeded", "canceled"}
 
@@ -78,6 +78,7 @@ class YooKassaMcpPayments:
         url: str = "https://mcp.yookassa.ru",
         gateway_id: str = "",
         transport=None,
+        shop_id: str = "",
     ):
         if not token:
             raise PrecheckError("Пустой токен MCP.")
@@ -87,6 +88,7 @@ class YooKassaMcpPayments:
         self._token = token
         self._url = url
         self._gateway_id = gateway_id
+        self._shop_id = shop_id
         self._transport = transport
         self._protocol = "2025-03-26"
         self._session_id: str | None = None
@@ -116,7 +118,6 @@ class YooKassaMcpPayments:
                 "Платёж не создан, сообщение не отправлено."
             )
         description = _description(service_name, price, rate)
-        # No receipt key: the published tool schema does not accept one.
         arguments: dict = {
             "amount": {"value": money_string(expected), "currency": "RUB"},
             "description": description,
@@ -143,6 +144,13 @@ class YooKassaMcpPayments:
             raise PrecheckError(
                 f"get_payment вернул другой платёж, не {payment_id}. Сообщение не отправлено."
             )
+        if fetched.get("status") not in _LINK_STATUSES:
+            raise PrecheckError("При сверке ЮKassa вернула платёж, который уже нельзя оплатить.")
+        for payload in (created, fetched):
+            if self._shop_id and _shop_id(payload) not in (None, self._shop_id):
+                raise PrecheckError("ЮKassa вернула платёж другого магазина.")
+            if self._url == HACKATHON_URL and payload.get("test") is False:
+                raise PrecheckError("ЮKassa вернула боевой платёж для тестового магазина.")
         if fetched_amount != expected:
             raise PrecheckError(
                 f"Сумма при сверке {money_string(fetched_amount)} RUB не равна предоплате "
@@ -310,7 +318,8 @@ def build_payments(env: Mapping[str, str]):
         return DryRunPayments()
     url = (env.get("YOOKASSA_MCP_URL") or "https://mcp.yookassa.ru").strip()
     gateway = (env.get("YOOKASSA_GATEWAY_ID") or "").strip()
-    return YooKassaMcpPayments(token=token, url=url, gateway_id=gateway)
+    return YooKassaMcpPayments(token=token, url=url, gateway_id=gateway,
+                              shop_id=(env.get("YOOKASSA_SHOP_ID") or "").strip())
 
 
 def parse_mcp_body(body: bytes, content_type: str) -> dict:
