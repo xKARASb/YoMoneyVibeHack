@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 
 from ranshe.errors import PrecheckError
+from ranshe.guards import CHAT_TIMEOUT
 from ranshe.http import HttpResult
 
 
@@ -12,6 +13,15 @@ class AssistantMessage:
     text: str
     function: str | None = None
     arguments: dict | None = None
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(part if isinstance(part, str) else part.get("text", "") for part in content)
+    if not isinstance(content, str):
+        return ""
+    return content.strip()
 
 
 def read_assistant_message(body: bytes) -> AssistantMessage:
@@ -23,7 +33,7 @@ def read_assistant_message(body: bytes) -> AssistantMessage:
         if reason == "stop":
             content = message["content"]
             if isinstance(content, list):
-                content = "".join(p if isinstance(p, str) else p.get("text", "") for p in content)
+                content = "".join(part if isinstance(part, str) else part.get("text", "") for part in content)
             if (not message.get("function_call") and not message.get("tool_calls")
                     and isinstance(content, str)):
                 return AssistantMessage(content.strip())
@@ -38,8 +48,8 @@ def read_assistant_message(body: bytes) -> AssistantMessage:
         if isinstance(args, str):
             args = json.loads(args)
         if isinstance(name, str) and isinstance(args, dict):
-            return AssistantMessage("", name, args)
-    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return AssistantMessage(_message_text(message), name, args)
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
         pass
     raise PrecheckError("Модель не завершила ответ. Попробуйте ещё раз.")
 
@@ -68,7 +78,7 @@ class OpenAICompatibleCompleter:
                 "Content-Type": "application/json",
             },
             body,
-            45,
+            CHAT_TIMEOUT,
         )
         text = result.body.decode("utf-8", "replace")
         if self._api_key:

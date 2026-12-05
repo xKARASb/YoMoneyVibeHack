@@ -19,10 +19,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ranshe.channels import DeliveryLog, channel_for
 from ranshe.clock import MOSCOW, format_moment, moment_iso
+from ranshe.constraints import constraints_for_clients, load_constraints, save_constraint
 from ranshe.db import Store, decimal_of, insert_businesses, parse_local, seed
 from ranshe.errors import PrecheckError
 from ranshe.config import server_env
-from ranshe.interpret import Decision, build_reader
+from ranshe.guards import CHAT_CALL_BUDGET, MODEL_FALLBACK, chat_calls, spend_chat_call
+from ranshe.interpret import Decision, build_reader, keyword_interpret
 from ranshe.models import Person
 from ranshe.money import deposit_amount, money_string, rate_label
 from ranshe.rebook import (
@@ -147,7 +149,14 @@ def create_app(
         form = _is_form(request)
         text = await _read_text(request)
         with store.lock:
-            payload = _client_message(store, app, dialogue_id, text)
+            turn = _prepare_client_message(store, app, dialogue_id, text)
+        if turn.decision is None:
+            try:
+                turn.decision = app.state.reader.respond(text, turn.context)
+            except PrecheckError:
+                turn.decision = Decision(None, "unavailable", MODEL_FALLBACK)
+        with store.lock:
+            payload = _finish_client_message(store, app, turn)
         if form:
             return RedirectResponse(f"/chat/{dialogue_id}", status_code=303)
         return payload
@@ -465,7 +474,16 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     return _case_payload(store, app, case_id)
 
 
-def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> dict:
+class _Turn:
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+def _prepare_client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> _Turn:
+    """Save the client line and decide whether a model call is still allowed.
+
+    The model call itself happens after this returns, without the store lock.
+    """
     _use_clock(app)
     conn = store.conn
     dialogue = conn.execute("SELECT * FROM dialogues WHERE id = ?", (dialogue_id,)).fetchone()
@@ -556,28 +574,73 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
             "currency": service["currency"], "deposit_rate": rate_label(rate),
             "offered_time": format_moment(slot), "current_time_of_visit": format_moment(later) if later else None,
             "offered_start": slot.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M"),
+            "current_start": later.astimezone(MOSCOW).strftime("%Y-%m-%d %H:%M") if later else None,
             "now": format_moment(_moment_now()),
             "payment_available": payment is None or payment["client_id"] == person.id,
             "payment_status": payment["status"] if payment and payment["client_id"] == person.id else None,
-            "offer_status": intent, "status_detail": reply,
+            "offer_status": intent,
+            "status_detail": reply or (
+                f"{person.name}, ссылка на оплату этого времени уже выдана. Вторую ссылку не отправляю."
+                if payment and payment["client_id"] != person.id else ""
+            ),
+            "constraints": load_constraints(conn, business["id"], person.id, _moment_now()),
             "history": [
                 {"role": row["role"], "text": re.sub(r"https?://\S+", "[ссылка]", row["body"])[:800]}
                 for row in reversed(recent)
             ],
         }
-    try:
-        decision = Decision() if intent == "payment_in_progress" else reader.respond(text, context)
-    except PrecheckError:
-        decision = Decision(None, "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
-    expired_during_reply = intent == "open" and _mark_expired(conn, case)
+    decision = None
+    if intent == "payment_in_progress" or reader.completer is None:
+        try:
+            decision = Decision() if intent == "payment_in_progress" else reader.respond(text, context)
+        except PrecheckError:
+            decision = Decision(None, "unavailable", MODEL_FALLBACK)
+    elif chat_calls(conn, case["id"]) >= CHAT_CALL_BUDGET:
+        action = keyword_interpret(text)
+        decision = Decision(None if action in {"agree", "unclear"} else action, "local")
+    else:
+        spend_chat_call(conn, case["id"])
+    conn.commit()
+    return _Turn(
+        dialogue_id=dialogue_id, text=text, dialogue=dialogue, case=case, business=business,
+        person=person, service=service, appointment=appointment, slot=slot, later=later,
+        client_event_id=client_event_id, intent=intent, reply=reply, context=context, decision=decision,
+    )
+
+
+def _finish_client_message(store: Store, app: FastAPI, turn: _Turn) -> dict:
+    _use_clock(app)
+    conn = store.conn
+    decision = turn.decision or Decision(None, "unavailable", MODEL_FALLBACK)
+    intent, reply = turn.intent, turn.reply
+    person, slot, later = turn.person, turn.slot, turn.later
+    payment_id = None
+    confirmation_url = None
+    link_already_out = False
+    if intent == "open":
+        payment = conn.execute(
+            "SELECT client_id, status FROM payments WHERE case_id = ?",
+            (turn.case["id"],),
+        ).fetchone()
+        if (payment and payment["client_id"] != person.id
+                and payment["status"] in {"creating", "pending", "demo-paid"}):
+            intent = "payment_in_progress"
+            link_already_out = True
+            reply = (
+                f"Окно на {format_moment(slot)} сейчас оплачивает другой клиент. "
+                "Ваша прежняя запись сохранена."
+            )
+    expired_during_reply = intent == "open" and _mark_expired(conn, turn.case)
     if expired_during_reply:
         intent, reply = "expired", _silence_reply(person.name, slot, later)
     can_accept = intent == "open"
     if can_accept:
         intent = decision.action
+    if decision.constraint:
+        save_constraint(conn, turn.business["id"], person.id, decision.constraint, _moment_now())
     conn.execute(
         "UPDATE events SET reply_intent = ?, reply_source = ? WHERE id = ?",
-        (decision.action if can_accept else None, decision.source, client_event_id),
+        (decision.action if can_accept else None, decision.source, turn.client_event_id),
     )
     if can_accept:
         if intent == "decline":
@@ -585,28 +648,30 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
             reply = decision.reply or f"Хорошо, {person.name}. Запись на {when} остаётся."
         elif intent == "agree":
             payment_id, confirmation_url, reply = _agree(
-                store, app, case, business, service, appointment, person, dialogue, slot
+                store, app, turn.case, turn.business, turn.service, turn.appointment,
+                person, turn.dialogue, slot,
             )
         else:
             reply = decision.reply or f"Для переноса доступно {format_moment(slot)}. Вам подходит это время?"
-    elif not expired_during_reply and decision.action is None and decision.reply and decision.source != "unavailable":
+    elif (not link_already_out and not expired_during_reply and decision.action is None
+            and decision.reply and decision.source != "unavailable"):
         # Closed offers can answer questions, but cannot create a payment or reopen the slot.
         reply = decision.reply
-    mode, delivered = _outbound(store, app, dialogue, business["name"], person, reply)
-    _message(conn, dialogue_id, "agent", reply)
+    mode, delivered = _outbound(store, app, turn.dialogue, turn.business["name"], person, reply)
+    _message(conn, turn.dialogue_id, "agent", reply)
     _event(
         conn,
-        case["id"],
+        turn.case["id"],
         "agent",
         delivered,
         client_id=person.id,
         client_name=person.name,
-        channel=dialogue["channel"],
+        channel=turn.dialogue["channel"],
         mode=mode,
     )
     conn.commit()
     return {
-        "dialogue_id": dialogue_id,
+        "dialogue_id": turn.dialogue_id,
         "intent": intent,
         "reply": reply,
         "payment_id": payment_id,
@@ -1240,6 +1305,7 @@ def _slot_gone_text(name: str, slot: datetime, later: datetime | None) -> str:
 
 
 def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
+    _use_clock(app)
     conn = store.conn
     case = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
     if case is None:
@@ -1335,6 +1401,12 @@ def _case_payload(store: Store, app: FastAPI, case_id: str) -> dict:
             ).fetchall()
         ],
         "told_slot_gone": told,
+        "constraints": constraints_for_clients(
+            conn,
+            business["id"],
+            [row["client_id"] for row in dialogues],
+            _moment_now(),
+        ),
         "events": [
             {
                 "kind": event["kind"],

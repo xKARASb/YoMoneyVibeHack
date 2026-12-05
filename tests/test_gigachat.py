@@ -112,7 +112,8 @@ class GigaTests(unittest.TestCase):
             payload = json.loads(body)
             self.assertEqual(payload["model"], "GigaChat-2")
             self.assertEqual(
-                [f["name"] for f in payload["functions"]], ["keep_current_visit"]
+                [f["name"] for f in payload["functions"]],
+                ["keep_current_visit", "save_client_constraint"],
             )
             return decline()
 
@@ -318,6 +319,80 @@ class GigaTests(unittest.TestCase):
                 result = client.post(chat + "/messages", json={"text": "Можно ссылку?"}).json()
                 self.assertEqual(result["intent"], "expired")
                 self.assertIsNone(result["payment_id"])
+
+    def test_thursday_after_seven_is_stored_and_the_next_case_reads_it(self):
+        app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"})
+        saved = "Сейчас вижу только это окно. Вам подходит оно?"
+        later = "Записанное правило на месте, окно прежнее."
+        forgotten = "Правило уже не действует."
+        call = {
+            "name": "save_client_constraint",
+            "arguments": {"kind": "time_window", "not_before": "19:00", "weekdays": [3]},
+        }
+        replies = iter([token(), turn(saved, call=call, reason="function_call"), turn(later), turn(forgotten)])
+        with (
+            closing(app.state.store.conn),
+            TestClient(app) as client,
+            patch.object(app.state.reader.completer, "_post", side_effect=lambda *args: next(replies)) as network,
+        ):
+            opened = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
+            chat = "/chat/" + opened["dialogues"][0]["id"]
+            said = client.post(
+                chat + "/messages",
+                json={"text": "В четверг после семи, только после семи."},
+            ).json()
+            self.assertIsNone(said["intent"])
+            self.assertIsNone(said["payment_id"])
+            self.assertEqual(said["reply"], saved)
+            first = client.get("/cases/" + opened["case_id"]).json()
+            self.assertIsNone(first["payment_id"])
+            self.assertEqual(sum(event["kind"] == "payment_link" for event in first["events"]), 0)
+            self.assertEqual(first["constraints"][0]["client_id"], "cl-marina")
+            self.assertEqual(first["constraints"][0]["kind"], "time_window")
+            self.assertEqual(first["constraints"][0]["not_before"], "19:00")
+            self.assertEqual(first["constraints"][0]["weekdays"], [3])
+            self.assertNotIn("четверг", json.dumps(first["constraints"], ensure_ascii=False))
+            stored = app.state.store.conn.execute(
+                "SELECT note, expires_at FROM chat_constraints"
+            ).fetchone()
+            self.assertIsNone(stored["note"])
+            self.assertTrue(stored["expires_at"])
+            prompt = json.loads(network.call_args_list[1].args[2])
+            self.assertIn("save_client_constraint", [item["name"] for item in prompt["functions"]])
+            self.assertIn("названное окно", prompt["messages"][0]["content"])
+
+            app.state.store.conn.execute(
+                """
+                INSERT INTO appointments (
+                    id, business_id, client_id, service_id, specialist, starts_at, status, role
+                )
+                SELECT 'apt-clinic-freed-next', business_id, client_id, service_id, specialist,
+                       starts_at, 'booked', 'freed'
+                FROM appointments WHERE id = 'apt-clinic-freed'
+                """
+            )
+            app.state.store.conn.commit()
+            nxt = client.post("/yclients/appointments/apt-clinic-freed-next/cancel", json={}).json()
+            self.assertEqual(nxt["constraints"], first["constraints"])
+            follow = "/chat/" + nxt["dialogues"][0]["id"]
+            heard = client.post(follow + "/messages", json={"text": "А что вы запомнили?"}).json()
+            self.assertEqual(heard["reply"], later)
+            self.assertIsNone(heard["payment_id"])
+            remembered = json.loads(network.call_args_list[2].args[2])["messages"][0]["content"]
+            self.assertIn('"not_before": "19:00"', remembered)
+            self.assertIn("[3]", remembered)
+
+            app.state.store.conn.execute(
+                "UPDATE chat_constraints SET expires_at = '2000-01-01T00:00:00+03:00'"
+            )
+            app.state.store.conn.commit()
+            self.assertEqual(client.get("/cases/" + nxt["case_id"]).json()["constraints"], [])
+            again = client.post(follow + "/messages", json={"text": "Правило ещё живо?"}).json()
+            self.assertEqual(again["reply"], forgotten)
+            self.assertNotIn(
+                '"not_before": "19:00"',
+                json.loads(network.call_args_list[3].args[2])["messages"][0]["content"],
+            )
 
     def test_old_decline_is_migrated(self):
         db = sqlite3.connect(":memory:")

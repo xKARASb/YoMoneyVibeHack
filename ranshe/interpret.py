@@ -5,7 +5,9 @@ import json
 import re
 from dataclasses import dataclass
 
+from ranshe.constraints import normalize_constraint
 from ranshe.errors import PrecheckError
+from ranshe.guards import client_confirms, prose_conflicts, replacement_reply
 from ranshe.gigachat import GigaChatCompleter
 from ranshe.llm import OpenAICompatibleCompleter
 
@@ -43,7 +45,14 @@ CHAT_PROMPT = (
     "отказе от переноса используй keep_current_visit. Учитывай статус предложения. "
     "Ссылку выдаёт сервер, запись переносится только после проверки оплаты. "
     "Если payment_available=false, за это окно уже идёт оплата другим клиентом. "
-    "Если платежа ещё нет, не говори, что ссылка готова."
+    "Если платежа ещё нет, не говори, что ссылка готова. "
+    "После ответа на вопрос один раз спроси, подходит ли названное окно. "
+    "Не повторяй этот вопрос в каждом сообщении. "
+    "Если клиент назвал правило на будущее — час, дни недели или отказ от ранних переносов — "
+    "вызови save_client_constraint с полями и рядом дай обычный ответ. "
+    "Правило не меняет текущее окно, цену и запись: скажи, что сейчас видишь только это окно. "
+    "Срок правила записывает сервер. "
+    "На «подумаю», «сколько аванс» и чужой час request_payment_link не вызывай."
 )
 
 REQUEST_PAYMENT = {
@@ -61,6 +70,27 @@ KEEP_VISIT = {
                    "Клиент прямо просит оставить прежнюю запись или сообщает, что не придёт раньше.",
     "parameters": {"type": "object", "properties": {}},
 }
+SAVE_CONSTRAINT = {
+    "name": "save_client_constraint",
+    "description": "Запомнить ограничение клиента для будущих предложений. "
+                   "Не меняет текущее окно, цену и запись. Вызывать вместе с обычным ответом, "
+                   "когда клиент назвал правило: час, дни, отказ от переносов. "
+                   "Дни недели: 0 понедельник … 6 воскресенье. Часы — ЧЧ:ММ, Europe/Moscow.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["time_window", "weekdays", "no_earlier", "note"],
+            },
+            "not_before": {"type": "string", "description": "ЧЧ:ММ Europe/Moscow или пусто"},
+            "not_after": {"type": "string"},
+            "weekdays": {"type": "array", "items": {"type": "integer"}},
+            "note": {"type": "string"},
+        },
+        "required": ["kind"],
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -68,6 +98,7 @@ class Decision:
     action: str | None = None
     source: str = "local"
     reply: str = ""
+    constraint: dict | None = None
 
 
 class ReplyReader:
@@ -90,7 +121,7 @@ class ReplyReader:
         history = facts.pop("history", [])
         source = self.completer.model_name
         open_offer = facts.get("offer_status", "open") == "open"
-        functions = [KEEP_VISIT] if open_offer else []
+        functions = [KEEP_VISIT, SAVE_CONSTRAINT] if open_offer else []
         if open_offer and facts.get("offered_start") and facts.get("payment_available", True):
             functions.append(REQUEST_PAYMENT)
         system = CHAT_PROMPT + "\nДанные системы записи: " + json.dumps(facts, ensure_ascii=False)
@@ -101,18 +132,47 @@ class ReplyReader:
         messages.append({"role": "user", "content": text})
         answer = self.completer.complete(messages, functions)
         if answer.function is None:
-            if (not answer.text or len(answer.text) > 2000
-                    or re.search(r"https?://|www\.", answer.text, re.I)):
+            if not _acceptable_reply(answer.text):
                 raise PrecheckError("В ответе нет подходящего текста для клиента.")
-            return Decision(None, source, answer.text)
+            return Decision(None, source, _guarded_text(answer.text, facts))
         if (answer.function == "request_payment_link" and REQUEST_PAYMENT in functions
                 and answer.arguments == {"start_at": facts["offered_start"]}):
-            return Decision("agree", source)
+            if client_confirms(text):
+                return Decision("agree", source)
+            return Decision(None, source, _rejected_reply(facts))
         if answer.function == "keep_current_visit" and KEEP_VISIT in functions and not answer.arguments:
             return Decision("decline", source)
-        if open_offer and facts.get("offered_time"):
-            return Decision(None, source, f"Доступное окно — {facts['offered_time']}. Вам подходит это время?")
-        return Decision(None, source, facts.get("status_detail") or "Какое время вы имеете в виду?")
+        if answer.function == "save_client_constraint" and SAVE_CONSTRAINT in functions:
+            decision = _constraint_decision(answer.text, answer.arguments, source, facts)
+            return Decision(None, source, _guarded_text(decision.reply, facts), decision.constraint)
+        return Decision(None, source, _rejected_reply(facts))
+
+
+def _acceptable_reply(text: str) -> bool:
+    return bool(text) and len(text) <= 2000 and not re.search(r"https?://|www\.", text, re.IGNORECASE)
+
+
+def _guarded_text(text: str, facts: dict) -> str:
+    if text and prose_conflicts(text, facts):
+        return replacement_reply(facts)
+    return text
+
+
+def _rejected_reply(facts: dict) -> str:
+    return replacement_reply(facts)
+
+
+def _constraint_decision(text: str, arguments, source: str, facts: dict) -> Decision:
+    """A saved window needs a normal reply and never becomes a payment."""
+
+    constraint = normalize_constraint(arguments)
+    if constraint and _acceptable_reply(text):
+        return Decision(None, source, text, constraint)
+    if _acceptable_reply(text):
+        return Decision(None, source, text)
+    if facts.get("offer_status", "open") == "open" and facts.get("offered_time"):
+        return Decision(None, source, f"Доступное окно — {facts['offered_time']}. Вам подходит это время?")
+    return Decision(None, source, facts.get("status_detail") or "Какое время вы имеете в виду?")
 
 
 def build_reader(env) -> ReplyReader:
