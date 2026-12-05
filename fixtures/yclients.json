@@ -24,18 +24,18 @@
       },
       "people": [
         {"id": "cl-pavel", "name": "Павел Ершов", "has_telegram": false, "phone": "+79000000000", "email": null, "script": []},
-        {"id": "cl-oleg", "name": "Олег Ближний", "has_telegram": true, "phone": null, "email": null, "script": []},
-        {"id": "cl-nina", "name": "Нина Другая", "has_telegram": false, "phone": null, "email": "nina@example.invalid", "script": []},
-        {"id": "cl-marina", "name": "Марина Ковалёва", "has_telegram": true, "phone": "+79000000001", "email": "marina@example.invalid", "script": [{"say": "Не смогу, оставлю свою запись"}]},
-        {"id": "cl-ilya", "name": "Илья Петров", "has_telegram": false, "phone": "+79000000002", "email": null, "script": [{"say": "Беру это время"}, {"pay": true}]},
-        {"id": "cl-sveta", "name": "Светлана Орлова", "has_telegram": false, "phone": null, "email": "sveta@example.invalid", "script": []}
+        {"id": "cl-oleg", "name": "Олег Ближний", "has_telegram": true, "phone": null, "email": null, "script": [], "facts": {"time_not_before": "08:00", "time_not_after": "12:00", "preference": "любое утро раньше", "past_reply": "asked_for_earlier"}},
+        {"id": "cl-nina", "name": "Нина Другая", "has_telegram": false, "phone": null, "email": "nina@example.invalid", "script": [], "facts": {"preference": "другая услуга"}},
+        {"id": "cl-marina", "name": "Марина Ковалёва", "has_telegram": true, "phone": "+79000000001", "email": "marina@example.invalid", "script": [{"say": "Не смогу, оставлю свою запись"}], "facts": {"time_not_before": "18:00", "time_not_after": "21:00", "preference": "только вечер", "past_reply": "declined_early_hour"}},
+        {"id": "cl-ilya", "name": "Илья Петров", "has_telegram": false, "phone": "+79000000002", "email": null, "script": [{"say": "Беру это время"}, {"pay": true}], "facts": {"preference": "готов раньше в то же время", "past_reply": "accepted_earlier"}},
+        {"id": "cl-sveta", "name": "Светлана Орлова", "has_telegram": false, "phone": null, "email": "sveta@example.invalid", "script": [], "facts": {"time_not_before": "09:00", "time_not_after": "12:00", "preference": "утро, аванс уже внесён"}}
       ],
       "visits": [
-        {"id": "apt-clinic-soon", "client_id": "cl-oleg", "service_id": "svc-therapy", "offset_days": 1},
-        {"id": "apt-clinic-other", "client_id": "cl-nina", "service_id": "svc-uzd", "offset_days": 20},
-        {"id": "apt-clinic-marina", "client_id": "cl-marina", "service_id": "svc-therapy", "offset_days": 21},
-        {"id": "apt-clinic-ilya", "client_id": "cl-ilya", "service_id": "svc-therapy", "offset_days": 30},
-        {"id": "apt-clinic-sveta", "client_id": "cl-sveta", "service_id": "svc-therapy", "offset_days": 45}
+        {"id": "apt-clinic-soon", "client_id": "cl-oleg", "service_id": "svc-therapy", "offset_days": 2, "clock": "14:00"},
+        {"id": "apt-clinic-other", "client_id": "cl-nina", "service_id": "svc-uzd", "offset_days": 20, "clock": "11:00"},
+        {"id": "apt-clinic-marina", "client_id": "cl-marina", "service_id": "svc-therapy", "offset_days": 21, "clock": "19:00"},
+        {"id": "apt-clinic-ilya", "client_id": "cl-ilya", "service_id": "svc-therapy", "offset_days": 30, "clock": "14:00"},
+        {"id": "apt-clinic-sveta", "client_id": "cl-sveta", "service_id": "svc-therapy", "offset_days": 45, "clock": "10:00", "prepaid": true}
       ]
     },
     {
@@ -60,18 +60,18 @@
       },
       "people": [
         {"id": "cl-denis", "name": "Денис Волков", "has_telegram": false, "phone": "+79000000010", "email": null, "script": []},
-        {"id": "cl-zavtra", "name": "Павел Завтрашний", "has_telegram": false, "phone": "+79000000011", "email": null, "script": []},
-        {"id": "cl-beard", "name": "Роман Бороды", "has_telegram": false, "phone": null, "email": "roman@example.invalid", "script": []},
-        {"id": "cl-artem", "name": "Артём Сафин", "has_telegram": true, "phone": null, "email": null, "script": [{"say": "Уже не успею, в следующий раз предложите"}]},
-        {"id": "cl-lena", "name": "Лена Григорьева", "has_telegram": false, "phone": null, "email": "lena@example.invalid", "script": [{"say": "Беру это время"}, {"pay": true}]},
-        {"id": "cl-gleb", "name": "Глеб Никитин", "has_telegram": false, "phone": "+79000000012", "email": null, "script": []}
+        {"id": "cl-zavtra", "name": "Павел Завтрашний", "has_telegram": false, "phone": "+79000000011", "email": null, "script": [], "facts": {"preference": "запись слишком близко"}},
+        {"id": "cl-beard", "name": "Роман Бороды", "has_telegram": false, "phone": null, "email": "roman@example.invalid", "script": [], "facts": {"preference": "другая услуга"}},
+        {"id": "cl-artem", "name": "Артём Сафин", "has_telegram": true, "phone": null, "email": null, "script": [{"say": "Уже не успею, в следующий раз предложите"}], "facts": {"time_not_before": "19:00", "time_not_after": "21:00", "preference": "только после работы", "past_reply": "declined_early_hour"}},
+        {"id": "cl-lena", "name": "Лена Григорьева", "has_telegram": false, "phone": null, "email": "lena@example.invalid", "script": [{"say": "Беру это время"}, {"pay": true}], "facts": {"preference": "можно раньше в это же время", "past_reply": "accepted_earlier"}},
+        {"id": "cl-gleb", "name": "Глеб Никитин", "has_telegram": false, "phone": "+79000000012", "email": null, "script": [], "facts": {"time_not_before": "10:00", "time_not_after": "13:00", "preference": "утро"}}
       ],
       "visits": [
-        {"id": "apt-barber-soon", "client_id": "cl-zavtra", "service_id": "svc-cut", "offset_days": 1},
-        {"id": "apt-barber-other", "client_id": "cl-beard", "service_id": "svc-beard", "offset_days": 20},
-        {"id": "apt-barber-artem", "client_id": "cl-artem", "service_id": "svc-cut", "offset_days": 18},
-        {"id": "apt-barber-lena", "client_id": "cl-lena", "service_id": "svc-cut", "offset_days": 27},
-        {"id": "apt-barber-gleb", "client_id": "cl-gleb", "service_id": "svc-cut", "offset_days": 40}
+        {"id": "apt-barber-soon", "client_id": "cl-zavtra", "service_id": "svc-cut", "offset_days": 2, "clock": "14:00"},
+        {"id": "apt-barber-other", "client_id": "cl-beard", "service_id": "svc-beard", "offset_days": 20, "clock": "16:00"},
+        {"id": "apt-barber-artem", "client_id": "cl-artem", "service_id": "svc-cut", "offset_days": 18, "clock": "20:00"},
+        {"id": "apt-barber-lena", "client_id": "cl-lena", "service_id": "svc-cut", "offset_days": 27, "clock": "14:00"},
+        {"id": "apt-barber-gleb", "client_id": "cl-gleb", "service_id": "svc-cut", "offset_days": 40, "clock": "11:00", "prepaid": true}
       ]
     }
   ]

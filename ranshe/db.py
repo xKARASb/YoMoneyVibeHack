@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS clients (
     email TEXT,
     PRIMARY KEY (business_id, id)
 );
+CREATE TABLE IF NOT EXISTS client_facts (
+    business_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    time_not_before TEXT,
+    time_not_after TEXT,
+    preference TEXT NOT NULL DEFAULT '',
+    past_reply TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (business_id, client_id)
+);
 CREATE TABLE IF NOT EXISTS appointments (
     id TEXT PRIMARY KEY,
     business_id TEXT NOT NULL,
@@ -44,7 +53,8 @@ CREATE TABLE IF NOT EXISTS appointments (
     specialist TEXT NOT NULL DEFAULT '',
     starts_at TEXT NOT NULL,
     status TEXT NOT NULL,
-    role TEXT NOT NULL
+    role TEXT NOT NULL,
+    prepaid INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY,
@@ -130,6 +140,9 @@ def init_db(conn: sqlite3.Connection) -> None:
     case_columns = {row[1] for row in conn.execute("PRAGMA table_info(cases)")}
     if "offer_expires_at" not in case_columns:
         conn.execute("ALTER TABLE cases ADD COLUMN offer_expires_at TEXT")
+    appointment_columns = {row[1] for row in conn.execute("PRAGMA table_info(appointments)")}
+    if "prepaid" not in appointment_columns:
+        conn.execute("ALTER TABLE appointments ADD COLUMN prepaid INTEGER NOT NULL DEFAULT 0")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
     if "reply_source" not in columns:
         conn.execute("ALTER TABLE events ADD COLUMN reply_source TEXT")
@@ -199,12 +212,28 @@ def insert_businesses(conn: sqlite3.Connection, businesses: tuple[Business, ...]
                     person.email,
                 ),
             )
+            facts = person.facts
+            conn.execute(
+                """
+                INSERT INTO client_facts (
+                    business_id, client_id, time_not_before, time_not_after, preference, past_reply
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    business.id,
+                    person.id,
+                    facts.time_not_before,
+                    facts.time_not_after,
+                    facts.preference,
+                    facts.past_reply,
+                ),
+            )
         freed = business.freed
         conn.execute(
             """
             INSERT INTO appointments (
-                id, business_id, client_id, service_id, specialist, starts_at, status, role
-            ) VALUES (?, ?, ?, ?, ?, ?, 'booked', 'freed')
+                id, business_id, client_id, service_id, specialist, starts_at, status, role, prepaid
+            ) VALUES (?, ?, ?, ?, ?, ?, 'booked', 'freed', 0)
             """,
             (
                 freed.appointment_id,
@@ -219,8 +248,8 @@ def insert_businesses(conn: sqlite3.Connection, businesses: tuple[Business, ...]
             conn.execute(
                 """
                 INSERT INTO appointments (
-                    id, business_id, client_id, service_id, specialist, starts_at, status, role
-                ) VALUES (?, ?, ?, ?, '', ?, 'booked', 'visit')
+                    id, business_id, client_id, service_id, specialist, starts_at, status, role, prepaid
+                ) VALUES (?, ?, ?, ?, '', ?, 'booked', 'visit', ?)
                 """,
                 (
                     visit.id,
@@ -228,6 +257,7 @@ def insert_businesses(conn: sqlite3.Connection, businesses: tuple[Business, ...]
                     visit.client_id,
                     visit.service_id,
                     moment_iso(visit.starts_at),
+                    1 if visit.prepaid else 0,
                 ),
             )
 

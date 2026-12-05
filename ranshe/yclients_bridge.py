@@ -9,8 +9,9 @@ from datetime import datetime, timedelta
 
 from fastapi import HTTPException
 
-from ranshe.clock import MOSCOW, moment_iso
+from ranshe.clock import MOSCOW
 from ranshe.errors import PrecheckError
+from ranshe.facts import fields_from_custom, pack_visit
 from ranshe.yclients_api import YClientsClient, _configured, company_map_from_env
 
 
@@ -69,16 +70,25 @@ class YClientsAccess:
             if appointment is None:
                 continue
             person = people[appointment["client_id"]]
+            client = record.get("client") or {}
+            fields = fields_from_custom(client.get("custom_fields"))
             visits.append(
-                {
-                    "client_id": appointment["client_id"],
-                    "service_id": appointment["service_id"],
-                    "starts_at": moment_iso(datetime.fromisoformat(record["datetime"])),
-                    "name": person["name"],
-                    "has_telegram": person["has_telegram"],
-                    "phone": person["phone"],
-                    "email": person["email"],
-                }
+                pack_visit(
+                    visit_id=api_id,
+                    client_id=appointment["client_id"],
+                    service_id=appointment["service_id"],
+                    starts_at=record["datetime"],
+                    name=person["name"],
+                    has_telegram=person["has_telegram"],
+                    phone=person["phone"],
+                    email=person["email"],
+                    prepaid=record.get("prepaid"),
+                    time_not_before=fields["time_not_before"],
+                    time_not_after=fields["time_not_after"],
+                    preference=fields["preference"],
+                    past_reply=fields["past_reply"],
+                    slot=slot,
+                )
             )
         visits.sort(key=lambda item: (item["starts_at"], item["client_id"]))
         return visits
