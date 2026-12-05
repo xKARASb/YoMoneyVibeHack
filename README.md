@@ -53,22 +53,19 @@ python3 -m unittest discover -s tests
 
 ## GigaChat для ответов клиентов
 
-Для быстрого разбора коротких реплик по умолчанию используется `GigaChat-2`. Добавьте **Authorization Key** серверной переменной `GIGACHAT_CREDENTIALS`. Сервис сам получит OAuth-токен и будет переиспользовать его до обновления. По умолчанию scope — `GIGACHAT_API_PERS`; для другого типа проекта укажите значение из кабинета в `GIGACHAT_SCOPE`. Имя модели меняется через `GIGACHAT_MODEL`. Если нужны сертификаты НУЦ, установите их по [инструкции Сбера](https://developers.sber.ru/docs/ru/gigachat/certificates) либо задайте путь к доверенному PEM-файлу через `GIGACHAT_CA_BUNDLE`. Проверка TLS включена.
+Скопируйте `.env.example` в `.env` в корне проекта. Заполните `GIGACHAT_CLIENT_ID` и `GIGACHAT_CLIENT_SECRET` из кабинета Сбера или передайте готовый Authorization Key через `GIGACHAT_CREDENTIALS`. Системное окружение имеет приоритет над одноимёнными значениями файла. Для общего стенда задайте ключ в закрытых секретах серверного процесса. Локальный `.env` исключён из Git.
 
-Быстрая проверка реального провайдера из корня проекта:
+По умолчанию используются `GigaChat-2` и `GIGACHAT_API_PERS`. Тип проекта можно изменить через `GIGACHAT_SCOPE`, модель через `GIGACHAT_MODEL`. OAuth-токен кешируется. Клиент проверяет TLS и использует публичный [корневой сертификат НУЦ](https://developers.sber.ru/docs/ru/gigachat/certificates). Дополнительный PEM задаётся в `GIGACHAT_CA_BUNDLE`.
 
-```bash
-python3 -m ranshe.check_gigachat
+Из корня проекта в PowerShell или Bash:
+
+```sh
+python -m pip install -r requirements.txt
+python -m ranshe.check_gigachat
+python -m uvicorn ranshe.asgi:app --host 127.0.0.1 --port 8000
 ```
 
-Команда один раз попросит ключ скрытым вводом, если его нет в окружении. Она проверяет OAuth и отправляет одну синтетическую фразу модели. Ожидаемый результат — `decline`. Платежи, SQLite и каналы доставки не используются. Это отдельный процесс: для работы сервера ключ тоже нужно передать в его окружение. В Bash можно настроить и запустить обе команды в одной сессии:
-
-```bash
-read -rsp 'GigaChat Authorization Key: ' GIGACHAT_CREDENTIALS; echo
-export GIGACHAT_CREDENTIALS
-export LLM_PROVIDER=gigachat
-python3 -m ranshe.check_gigachat && python3 -m uvicorn ranshe.asgi:app --host 127.0.0.1 --port 8000
-```
+Первая проверка отправляет одну синтетическую фразу через тот же обработчик модели, что используется чатом. При корректном ответе выводится `decline`. Чтобы проверить полный сценарий, откройте `/admin`, отмените демо-запись и откройте диалог клиента.
 
 Без явного выбора провайдера ключ GigaChat имеет приоритет, затем используются настройки OpenAI, затем локальные правила. `LLM_PROVIDER=openai` и `LLM_PROVIDER=demo` позволяют выбрать режим явно. Даже при подключённом GigaChat однозначные фразы обрабатываются локально. Чтобы проверить именно вызов модели в веб-чате, отправьте «Сегодня у меня другие планы, пожалуйста, сохраните прежнюю дату». Журнал читает сохранённое решение из SQLite и не расходует токены на повторную классификацию.
 

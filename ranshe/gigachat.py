@@ -5,6 +5,7 @@ import ssl
 import threading
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 
@@ -44,6 +45,7 @@ class GigaChatCompleter:
         self._lock = threading.Lock()
         if transport is None:
             tls = ssl.create_default_context()
+            tls.load_verify_locations(cafile=str(Path(__file__).with_name("russian_trusted_root_ca.pem")))
             if ca_bundle:
                 try:
                     tls.load_verify_locations(cafile=ca_bundle)

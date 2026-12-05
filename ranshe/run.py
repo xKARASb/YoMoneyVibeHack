@@ -13,6 +13,7 @@ warnings.filterwarnings(
 from fastapi.testclient import TestClient
 
 from ranshe.app import create_app
+from ranshe.config import server_env
 from ranshe.demo import play
 from ranshe.errors import PrecheckError
 from ranshe.schedule import default_fixture_path
@@ -69,7 +70,7 @@ def print_report(report: dict, stdout) -> None:
 
 def main(argv=None, env=None, stdout=None, stderr=None) -> int:
     if env is None:
-        env = os.environ
+        env = server_env()
     if stdout is None:
         stdout = sys.stdout
     if stderr is None:

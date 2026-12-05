@@ -1,16 +1,16 @@
 """One real model request with a synthetic reply. Never sends messages or creates payments."""
 
 import getpass
-import os
 import sys
 
+from ranshe.config import server_env
 from ranshe.errors import PrecheckError
 from ranshe.interpret import build_reader
 
 
 def main():
-    env = dict(os.environ, LLM_PROVIDER="gigachat")
-    if not env.get("GIGACHAT_CREDENTIALS") and sys.stdin.isatty():
+    env = dict(server_env(), LLM_PROVIDER="gigachat")
+    if not any(env.get(k) for k in ("GIGACHAT_CREDENTIALS", "GIGACHAT_CLIENT_ID", "GIGACHAT_CLIENT_SECRET")) and sys.stdin.isatty():
         env["GIGACHAT_CREDENTIALS"] = getpass.getpass(
             "Authorization Key GigaChat (ввод скрыт): "
         )

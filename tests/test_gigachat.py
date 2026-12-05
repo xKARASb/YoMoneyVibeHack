@@ -103,6 +103,15 @@ class GigaTests(unittest.TestCase):
             )
         self.assertEqual(calls, [OAUTH_URL])
 
+    def test_pair_from_server_environment(self):
+        env = {"GIGACHAT_CLIENT_ID": "id", "GIGACHAT_CLIENT_SECRET": "secret"}
+        reader = build_reader(env)
+        with patch.object(reader.completer, "_post", side_effect=[token(), completion()]) as post:
+            self.assertEqual(reader.interpret("Сегодня другие планы"), "decline")
+            self.assertEqual(post.call_args_list[0].args[1]["Authorization"], "Basic aWQ6c2VjcmV0")
+        with self.assertRaises(PrecheckError):
+            build_reader({"GIGACHAT_CLIENT_ID": "id"})
+
     def test_selector(self):
         reader = build_reader(
             {"GIGACHAT_CREDENTIALS": "test-key", "OPENAI_API_KEY": "other"}

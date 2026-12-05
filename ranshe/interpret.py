@@ -1,5 +1,6 @@
 """How a client reply is read. Clear phrases stay in code. A model is used only when a key is set and the phrase is not clear."""
 
+import base64
 import json
 import re
 
@@ -50,6 +51,12 @@ def build_reader(env) -> ReplyReader:
     if provider == "demo":
         return ReplyReader()
     credentials = (env.get("GIGACHAT_CREDENTIALS") or "").strip()
+    client_id = (env.get("GIGACHAT_CLIENT_ID") or "").strip()
+    secret = (env.get("GIGACHAT_CLIENT_SECRET") or "").strip()
+    if provider in {"auto", "gigachat"} and not credentials and (client_id or secret):
+        if not (client_id and secret):
+            raise PrecheckError("Укажите GIGACHAT_CLIENT_ID и GIGACHAT_CLIENT_SECRET вместе.")
+        credentials = base64.b64encode(f"{client_id}:{secret}".encode()).decode("ascii")
     if provider == "gigachat" or (provider == "auto" and credentials):
         return ReplyReader(GigaChatCompleter(
             credentials, env.get("GIGACHAT_SCOPE") or "GIGACHAT_API_PERS",
