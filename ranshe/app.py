@@ -528,9 +528,20 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
     else:
         intent, reply = "open", ""
 
+    payment = conn.execute(
+        "SELECT client_id, status FROM payments WHERE case_id = ?", (case["id"],)
+    ).fetchone()
+    if (intent == "open" and payment and payment["client_id"] != person.id
+            and payment["status"] in {"creating", "pending", "demo-paid"}):
+        intent = "payment_in_progress"
+        reply = (
+            f"Окно на {format_moment(slot)} сейчас оплачивает другой клиент. "
+            "Ваша прежняя запись сохранена."
+        )
+
     reader = app.state.reader
     context = None
-    if reader.completer is not None:
+    if reader.completer is not None and intent != "payment_in_progress":
         # The latest client message is already saved and is sent separately.
         recent = conn.execute(
             "SELECT role, body FROM messages WHERE dialogue_id = ? ORDER BY id DESC LIMIT 20 OFFSET 1",
@@ -538,9 +549,6 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
         ).fetchall()
         price = decimal_of(service["price"])
         rate = decimal_of(business["deposit_rate"])
-        payment = conn.execute(
-            "SELECT client_id, status FROM payments WHERE case_id = ?", (case["id"],)
-        ).fetchone()
         context = {
             "business": business["name"], "service": service["name"],
             "specialist": appointment["specialist"], "duration_minutes": service["duration_minutes"],
@@ -558,7 +566,7 @@ def _client_message(store: Store, app: FastAPI, dialogue_id: str, text: str) -> 
             ],
         }
     try:
-        decision = reader.respond(text, context)
+        decision = Decision() if intent == "payment_in_progress" else reader.respond(text, context)
     except PrecheckError:
         decision = Decision(None, "unavailable", "Сейчас не удаётся получить ответ. Попробуйте ещё раз.")
     expired_during_reply = intent == "open" and _mark_expired(conn, case)
