@@ -1,0 +1,21 @@
+[Unit]
+Description=YCLIENTS emulator journal for Ranshe
+After=network.target
+
+[Service]
+User=egorka
+Group=egorka
+WorkingDirectory=/home/egorka/ranshe
+EnvironmentFile=/home/egorka/.config/ranshe/server.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/egorka/ranshe/.venv/bin/python -m ranshe.yclients_emulator
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/egorka/.local/share/ranshe
+
+[Install]
+WantedBy=multi-user.target
