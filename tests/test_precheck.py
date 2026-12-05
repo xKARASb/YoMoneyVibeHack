@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -76,9 +77,10 @@ class StoryTest(unittest.TestCase):
             channels = {event["channel"] for event in opens}
             self.assertIn("telegram", channels)
             self.assertTrue(channels & {"sms", "email"})
-        rows = sqlite3.connect(self.db_path).execute(
-            "SELECT id, deposit_rate FROM businesses ORDER BY rowid"
-        ).fetchall()
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rows = db.execute(
+                "SELECT id, deposit_rate FROM businesses ORDER BY rowid"
+            ).fetchall()
         self.assertEqual([row[0] for row in rows], ["clinic-svetlaya", "barbershop-ugol"])
         self.assertEqual([row[1] for row in rows], ["0.05", "0.05"])
 
@@ -241,18 +243,15 @@ class StoryTest(unittest.TestCase):
         self.assertNotIn("succeeded", text)
 
     def test_command_process(self):
-        env = os.environ.copy()
-        for key in (
-            "YOOKASSA_MCP_TOKEN",
-            "TELEGRAM_BOT_TOKEN",
-            "TELEGRAM_CHAT_ID",
-            "OPENAI_API_KEY",
-            "LLM_API_KEY",
-            "LLM_PROVIDER",
-            "GIGACHAT_CREDENTIALS",
-        ):
-            env.pop(key, None)
-        env["PYTHONIOENCODING"] = "utf-8"
+        env = dict(
+            os.environ,
+            LLM_PROVIDER="demo",
+            YOOKASSA_MCP_TOKEN="",
+            TELEGRAM_BOT_TOKEN="",
+            TELEGRAM_CHAT_ID="",
+            RANSHE_FIXTURE=str(FIXTURE),
+            PYTHONIOENCODING="utf-8",
+        )
         import subprocess
 
         result = subprocess.run(
@@ -260,7 +259,7 @@ class StoryTest(unittest.TestCase):
             cwd=ROOT,
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

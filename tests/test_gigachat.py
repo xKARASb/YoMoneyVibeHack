@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -133,8 +134,8 @@ class GigaTests(unittest.TestCase):
             app = create_app(
                 str(Path(tmp) / "test.sqlite"), env={"GIGACHAT_CREDENTIALS": "test-key"}
             )
-            self.addCleanup(app.state.store.conn.close)
             with (
+                closing(app.state.store.conn),
                 TestClient(app) as client,
                 patch.object(
                     app.state.reader.completer,

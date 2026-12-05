@@ -141,8 +141,8 @@ class ReconcileDecisionTest(unittest.TestCase):
 
     def test_shop_id_comes_from_env_without_a_token(self):
         self.app, self.db_path = open_app(env={"YOOKASSA_SHOP_ID": SHOP})
-        self.addCleanup(self.app.state.store.conn.close)
         self.addCleanup(lambda: os.path.exists(self.db_path) and os.remove(self.db_path))
+        self.addCleanup(self.app.state.store.conn.close)
         self.assertEqual(self.app.state.gateway.mode, "dry-run")
         self.assertEqual(self.app.state.shop_id, SHOP)
         self.assertNotIn("YOOKASSA_MCP_TOKEN", self.app.state.env)
