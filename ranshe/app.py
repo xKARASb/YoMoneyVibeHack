@@ -36,6 +36,7 @@ from ranshe.rebook import (
 )
 from ranshe.schedule import default_fixture_path, load_businesses
 from ranshe.story import LATER_THAN, invite_text
+from ranshe.yclients_bridge import build_access
 from ranshe.yclients_webhook import register_yclients_webhook
 from ranshe.yookassa import build_payments
 
@@ -95,6 +96,7 @@ def create_app(
     app.state.reader = build_reader(settings)
     app.state.clock = clock or (lambda: datetime.now(MOSCOW))
     app.state.shop_id = str(settings.get("YOOKASSA_SHOP_ID") or "").strip()
+    app.state.yclients = build_access(settings)
 
     @app.exception_handler(PrecheckError)
     async def precheck_error(_request: Request, exc: PrecheckError):
@@ -316,17 +318,20 @@ def _cancel(store: Store, app: FastAPI, appointment_id: str, base_url: str) -> d
     amount = deposit_amount(price, rate)
     slot = parse_local(appointment["starts_at"])
     horizon = slot + LATER_THAN
-    visits = conn.execute(
-        """
-        SELECT a.client_id, a.service_id, a.starts_at,
-               c.name, c.has_telegram, c.phone, c.email
-        FROM appointments a
-        JOIN clients c ON c.business_id = a.business_id AND c.id = a.client_id
-        WHERE a.business_id = ? AND a.status = 'booked' AND a.id != ?
-        ORDER BY a.starts_at, a.client_id
-        """,
-        (business["id"], appointment_id),
-    ).fetchall()
+    if app.state.yclients is not None:
+        visits = app.state.yclients.pool_visits(conn, business["id"], appointment_id, slot)
+    else:
+        visits = conn.execute(
+            """
+            SELECT a.client_id, a.service_id, a.starts_at,
+                   c.name, c.has_telegram, c.phone, c.email
+            FROM appointments a
+            JOIN clients c ON c.business_id = a.business_id AND c.id = a.client_id
+            WHERE a.business_id = ? AND a.status = 'booked' AND a.id != ?
+            ORDER BY a.starts_at, a.client_id
+            """,
+            (business["id"], appointment_id),
+        ).fetchall()
     pool = []
     excluded = []
     seen: set[str] = set()
@@ -777,6 +782,19 @@ def _confirm(store: Store, app: FastAPI, payment_id: str) -> dict:
     ):
         _finish_refund(store, app, case, business, payment, person, REASON_MOVE)
         return _case_payload(store, app, case["id"])
+    if app.state.yclients is not None:
+        try:
+            app.state.yclients.move_visit(
+                business_id=business["id"],
+                visit_id=visit["id"],
+                starts_at=parse_local(appointment["starts_at"]),
+                specialist=appointment["specialist"],
+                seance_length=int(service["duration_minutes"]) * 60,
+            )
+        except PrecheckError:
+            conn.rollback()
+            _finish_refund(store, app, case, business, payment, person, REASON_MOVE)
+            return _case_payload(store, app, case["id"])
     try:
         conn.execute("UPDATE payments SET status = 'succeeded' WHERE id = ?", (payment_id,))
         conn.execute(
