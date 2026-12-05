@@ -130,10 +130,12 @@ class ReconcileDecisionTest(unittest.TestCase):
             self.assertIn(f'href="{LINK}"', client.get(chat).text)
             again = client.post(chat + "/messages", json={"text": "Беру это время"}).json()
             self.assertEqual(again["payment_id"], message["payment_id"])
-            confirm = "/payments/" + message["payment_id"] + "/confirm"
-            self.assertEqual(client.post(confirm, json={}).json()["paid"], "pending")
+            def report():
+                return client.post(chat + "/messages", json={"text": "Я всё оплатила!"}).json()
+            self.assertIn("пока не подтвердила", report()["reply"])
             app.state.gateway.status = "succeeded"
-            self.assertEqual(client.post(confirm, json={}).json()["status"], "rebooked")
+            self.assertIn("Запись перенесена", report()["reply"])
+            self.assertIn("Оплата подтверждена", report()["reply"])
             self.assertEqual(appointments(client)["apt-clinic-freed"]["status"], "booked")
 
     def test_payment_demo_requires_hackathon_configuration(self):
