@@ -1,9 +1,47 @@
 """OpenAI-compatible chat completion. Used only when a model key is set."""
 
 import json
+from dataclasses import dataclass
 
 from ranshe.errors import PrecheckError
 from ranshe.http import HttpResult
+
+
+@dataclass(frozen=True)
+class AssistantMessage:
+    text: str
+    function: str | None = None
+    arguments: dict | None = None
+
+
+def read_assistant_message(body: bytes) -> AssistantMessage:
+    """Only a completed native function call can request an application action."""
+    try:
+        choice = json.loads(body)["choices"][0]
+        message = choice["message"]
+        reason = choice["finish_reason"]
+        if reason == "stop":
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join(p if isinstance(p, str) else p.get("text", "") for p in content)
+            if (not message.get("function_call") and not message.get("tool_calls")
+                    and isinstance(content, str)):
+                return AssistantMessage(content.strip())
+            raise ValueError()
+        if reason == "function_call":
+            call = message["function_call"]
+        elif reason == "tool_calls" and len(message["tool_calls"]) == 1:
+            call = message["tool_calls"][0]["function"]
+        else:
+            raise ValueError()
+        name, args = call["name"], call["arguments"]
+        if isinstance(args, str):
+            args = json.loads(args)
+        if isinstance(name, str) and isinstance(args, dict):
+            return AssistantMessage("", name, args)
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        pass
+    raise PrecheckError("Модель не завершила ответ. Попробуйте ещё раз.")
 
 
 class OpenAICompatibleCompleter:
@@ -13,15 +51,15 @@ class OpenAICompatibleCompleter:
         self.model_name = model
         self._transport = transport
 
-    def complete(self, system: str, user: str) -> str:
+    def complete(self, messages: list, functions: list) -> AssistantMessage:
         payload = {
             "model": self.model_name,
             "temperature": 0,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
         }
+        if functions:
+            payload["tools"] = [{"type": "function", "function": f} for f in functions]
+            payload["tool_choice"] = "auto"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         result = self._post(
             f"{self._base_url}/chat/completions",
@@ -40,28 +78,7 @@ class OpenAICompatibleCompleter:
                 f"Языковая модель ответила HTTP {result.status}: {text[:300]}. "
                 "Счёт не создаётся, сообщение никому не отправляется."
             )
-        try:
-            parsed = json.loads(result.body.decode("utf-8"))
-            content = parsed["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
-            raise PrecheckError(
-                "Языковая модель вернула ответ без текста. "
-                "Счёт не создаётся, сообщение никому не отправляется."
-            ) from error
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    parts.append(str(item.get("text") or ""))
-            content = "".join(parts)
-        if not isinstance(content, str) or not content.strip():
-            raise PrecheckError(
-                "Языковая модель вернула пустой текст. "
-                "Счёт не создаётся, сообщение никому не отправляется."
-            )
-        return content.strip()
+        return read_assistant_message(result.body)
 
     def _post(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> HttpResult:
         if self._transport is not None:

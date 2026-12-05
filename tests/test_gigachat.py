@@ -28,21 +28,58 @@ def token(value="session"):
     )
 
 
-def completion(action="decline", text="Хорошо, сохраним прежнюю дату."):
-    return reply(
-        200,
-        {
-            "choices": [
-                {
-                    "message": {"content": json.dumps({"action": action, "reply": text})},
-                    "finish_reason": "stop",
-                }
-            ]
-        },
-    )
+def turn(text="", call=None, reason="stop"):
+    message = {"role": "assistant", "content": text}
+    if call is not None:
+        message["function_call"] = call
+    return reply(200, {"choices": [{"message": message, "finish_reason": reason}]})
+
+
+def decline():
+    return turn(call={"name": "keep_current_visit", "arguments": {}}, reason="function_call")
 
 
 class GigaTests(unittest.TestCase):
+    def test_conversation_and_correction_before_requesting_a_link(self):
+        app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"})
+        with closing(app.state.store.conn), TestClient(app) as client:
+            case = client.post("/yclients/appointments/apt-barber-freed/cancel", json={}).json()
+            chat = "/chat/" + case["dialogues"][1]["id"]
+            when = case["slot"][:16].replace("T", " ")
+            function = {"name": "request_payment_link", "arguments": {"start_at": when}}
+            answers = [token(), decline(), turn("Кирилл Орлов. Аванс за стрижку — 120 ₽."),
+                       turn("Поняла, вам подходит только вечер. Другое окно пока не подтверждено."),
+                       turn(call={**function, "arguments": {"start_at": "2000-01-01 18:00"}}, reason="function_call"),
+                       turn(call=function, reason="function_call"), turn(call=function, reason="function_call")]
+            with patch.object(app.state.reader.completer, "_post", side_effect=answers) as network:
+                def say(text):
+                    result = client.post(chat + "/messages", json={"text": text})
+                    self.assertEqual(result.status_code, 200, result.text)
+                    return result.json()
+
+                self.assertEqual(say("Пока оставьте прежнюю дату")["intent"], "decline")
+                question = say("А кто мастер и какой аванс?")
+                self.assertEqual(question["reply"], "Кирилл Орлов. Аванс за стрижку — 120 ₽.")
+                self.assertIsNone(question["intent"])
+                correction = say("Беру, только если после шести. Я раньше не успеваю.")
+                self.assertIsNone(correction["payment_id"])
+                self.assertIn("вечер", correction["reply"])
+                request = json.loads(network.call_args.args[2])
+                self.assertNotIn("response_format", request)
+                self.assertIn(question["reply"], [m["content"] for m in request["messages"]])
+                self.assertIsNone(say("Вот это вечернее время и оплачу")["payment_id"])
+                self.assertIsNone(client.get("/cases/" + case["case_id"]).json()["payment_id"])
+                agreement = say("Планы поменялись. Исходное предложенное время подходит, пришлите ссылку.")
+                self.assertEqual(agreement["intent"], "agree")
+                self.assertTrue(agreement["confirmation_url"])
+                self.assertEqual(say("Дайте эту ссылку ещё раз")["payment_id"], agreement["payment_id"])
+                report = client.get("/cases/" + case["case_id"]).json()
+                intents = [event["reply_intent"] for event in report["events"] if event["kind"] == "client"]
+                self.assertEqual(intents, ["decline", None, None, None, "agree", "agree"])
+                self.assertEqual(report["declined"], [])
+                self.assertEqual(sum(e["kind"] == "payment_link" for e in report["events"]), 1)
+                self.assertEqual(network.call_count, 7)
+
     def test_oauth_contract_model_and_reuse(self):
         calls = []
 
@@ -58,9 +95,9 @@ class GigaTests(unittest.TestCase):
             payload = json.loads(body)
             self.assertEqual(payload["model"], "GigaChat-2")
             self.assertEqual(
-                payload["response_format"]["schema"]["required"], ["action", "reply"]
+                [f["name"] for f in payload["functions"]], ["keep_current_visit"]
             )
-            return completion()
+            return decline()
 
         reader = ReplyReader(GigaChatCompleter("test-key", transport=transport))
         self.assertEqual(reader.interpret("Сегодня другие планы"), "decline")
@@ -84,7 +121,7 @@ class GigaTests(unittest.TestCase):
 
         with self.assertRaises(PrecheckError) as caught:
             GigaChatCompleter("test-key", transport=transport).complete(
-                "system", "text"
+                [{"role": "user", "content": "text"}], []
             )
         self.assertIn("401", str(caught.exception))
         self.assertNotIn("test-key", str(caught.exception))
@@ -100,14 +137,14 @@ class GigaTests(unittest.TestCase):
 
         with self.assertRaisesRegex(PrecheckError, "OAuth: HTTP 503"):
             GigaChatCompleter("test-key", transport=transport).complete(
-                "system", "text"
+                [{"role": "user", "content": "text"}], []
             )
         self.assertEqual(calls, [OAUTH_URL])
 
     def test_pair_from_server_environment(self):
         env = {"GIGACHAT_CLIENT_ID": "id", "GIGACHAT_CLIENT_SECRET": "secret"}
         reader = build_reader(env)
-        with patch.object(reader.completer, "_post", side_effect=[token(), completion()]) as post:
+        with patch.object(reader.completer, "_post", side_effect=[token(), decline()]) as post:
             self.assertEqual(reader.interpret("Сегодня другие планы"), "decline")
             self.assertEqual(post.call_args_list[0].args[1]["Authorization"], "Basic aWQ6c2VjcmV0")
         with self.assertRaises(PrecheckError):
@@ -140,7 +177,7 @@ class GigaTests(unittest.TestCase):
                 patch.object(
                     app.state.reader.completer,
                     "_post",
-                    side_effect=[token(), completion()],
+                    side_effect=[token(), decline()],
                 ) as network,
             ):
                 opened = client.post(
@@ -165,7 +202,7 @@ class GigaTests(unittest.TestCase):
             closing(app.state.store.conn),
             TestClient(app) as client,
             patch.object(app.state.reader.completer, "_post", side_effect=[
-                token(), completion("unclear", "Я помогаю с записью. Подойдёт предложенное время?")
+                token(), turn("Я помогаю с записью. Подойдёт предложенное время?"), decline()
             ]) as network,
         ):
             case = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
@@ -179,10 +216,10 @@ class GigaTests(unittest.TestCase):
             case = client.get("/cases/" + case["case_id"]).json()
             replies = [event for event in case["events"] if event["kind"] == "client"]
             self.assertEqual([(e["reply_source"], e["reply_intent"]) for e in replies],
-                             [("GigaChat-2", "unclear"), ("local", "decline")])
+                             [("GigaChat-2", None), ("GigaChat-2", "decline")])
             self.assertIsNone(case["payment_id"])
             self.assertIn("GigaChat-2", client.get("/admin/cases/" + case["case_id"]).text)
-            self.assertEqual(network.call_count, 2)
+            self.assertEqual(network.call_count, 3)
 
     def test_questions_get_generated_answers_with_history_even_after_expiry(self):
         app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"})
@@ -191,7 +228,7 @@ class GigaTests(unittest.TestCase):
         with (
             closing(app.state.store.conn), TestClient(app) as client,
             patch.object(app.state.reader.completer, "_post", side_effect=[
-                token(), completion("unclear", first), completion("unclear", second)
+                token(), turn(first), turn(second)
             ]) as network,
         ):
             case = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
@@ -213,37 +250,57 @@ class GigaTests(unittest.TestCase):
             self.assertIn("expired", prompt)
             self.assertEqual(network.call_count, 3)
 
-    def test_fenced_model_json_preserves_the_answer(self):
-        data = {"action": "unclear", "reply": "Приём длится 30 минут."}
-        envelope = {"choices": [{"finish_reason": "stop", "message": {
-            "content": "```json\n" + json.dumps(data, ensure_ascii=False) + "\n```"
-        }}]}
-        responses = iter([token(), reply(200, envelope)])
-        reader = ReplyReader(GigaChatCompleter("test-key", transport=lambda *args: next(responses)))
-        result = reader.respond("А сколько длится приём?")
-        self.assertEqual((result.action, result.reply), ("unclear", "Приём длится 30 минут."))
+    def test_text_or_unfinished_call_cannot_authorize_payment(self):
+        call = {"name": "request_payment_link", "arguments": {"start_at": "2026-12-06 12:00"}}
+        context = {"offer_status": "open", "offered_start": "2026-12-06 12:00"}
+        responses = iter([token(), turn(json.dumps(call)), turn(call=call, reason="length")])
+        reader = ReplyReader(GigaChatCompleter("key", transport=lambda *args: next(responses)))
+        self.assertIsNone(reader.respond("Как это работает?", context).action)
+        with self.assertRaises(PrecheckError):
+            reader.respond("Как это работает?", context)
 
-    def test_empty_structured_completion_can_answer_without_authorizing_a_payment(self):
-        def text_response(text):
-            return reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": text}}]})
-
-        responses = iter([token(), text_response(""), text_response("Приём длится полчаса.")])
-        requests = []
+    def test_closed_offer_does_not_advertise_or_execute_actions(self):
         def transport(url, headers, body, timeout):
-            if url == CHAT_URL:
-                requests.append(json.loads(body))
-            return next(responses)
+            if url == OAUTH_URL:
+                return token()
+            payload = json.loads(body)
+            self.assertNotIn("functions", payload)
+            self.assertEqual(payload["function_call"], "none")
+            return turn(call={"name": "request_payment_link", "arguments": {
+                "start_at": "2026-12-06 12:00"}}, reason="function_call")
+        reader = ReplyReader(GigaChatCompleter("key", transport=transport))
+        result = reader.respond("Можно ссылку?", {"offer_status": "expired", "status_detail": "Срок вышел."})
+        self.assertIsNone(result.action)
+        self.assertEqual(result.reply, "Срок вышел.")
 
-        result = ReplyReader(GigaChatCompleter("test-key", transport=transport)).respond("Сколько это займёт?")
-        self.assertEqual((result.action, result.reply), ("unclear", "Приём длится полчаса."))
-        self.assertEqual(len(requests), 2)
-        self.assertNotIn("response_format", requests[1])
+    def test_empty_stop_retries_the_conversation_without_creating_an_action(self):
+        replies = iter([token(), turn(), turn("Стрижка длится 45 минут.")])
+        reader = ReplyReader(GigaChatCompleter("test-key", transport=lambda *args: next(replies)))
+        result = reader.respond("Сколько длится стрижка?")
+        self.assertIsNone(result.action)
+        self.assertEqual(result.reply, "Стрижка длится 45 минут.")
 
-    def test_empty_structured_completion_can_recover_a_classified_reply(self):
-        empty = reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
-        responses = iter([token(), empty, completion("agree", "Вам подходит новое время.")])
-        reader = ReplyReader(GigaChatCompleter("test-key", transport=lambda *args: next(responses)))
-        self.assertEqual(reader.respond("Перенесите меня на предложенное время").action, "agree")
+    def test_slot_can_expire_while_the_model_is_answering(self):
+        from datetime import datetime, timedelta
+        from ranshe.clock import MOSCOW
+
+        now = datetime.now(MOSCOW)
+        app = create_app(":memory:", env={"GIGACHAT_CREDENTIALS": "test-key"}, clock=lambda: now)
+        with closing(app.state.store.conn), TestClient(app) as client:
+            case = client.post("/yclients/appointments/apt-clinic-freed/cancel", json={}).json()
+            start_at = case["slot"][:16].replace("T", " ")
+            def transport(url, headers, body, timeout):
+                nonlocal now
+                if url == OAUTH_URL:
+                    return token()
+                now += timedelta(minutes=16)
+                return turn(call={"name": "request_payment_link", "arguments": {"start_at": start_at}},
+                            reason="function_call")
+            with patch.object(app.state.reader.completer, "_post", side_effect=transport):
+                chat = "/chat/" + case["dialogues"][0]["id"]
+                result = client.post(chat + "/messages", json={"text": "Можно ссылку?"}).json()
+                self.assertEqual(result["intent"], "expired")
+                self.assertIsNone(result["payment_id"])
 
     def test_old_decline_is_migrated(self):
         db = sqlite3.connect(":memory:")
