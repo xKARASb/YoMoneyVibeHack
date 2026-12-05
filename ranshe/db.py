@@ -1,0 +1,213 @@
+"""SQLite storage for the synthetic schedule, dialogues, payments, and the case journal."""
+
+import sqlite3
+import threading
+from datetime import datetime
+from decimal import Decimal
+
+from ranshe.clock import moment_iso
+from ranshe.models import Business
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS businesses (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    city TEXT NOT NULL,
+    deposit_rate TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS services (
+    business_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    price TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    PRIMARY KEY (business_id, id)
+);
+CREATE TABLE IF NOT EXISTS clients (
+    business_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    has_telegram INTEGER NOT NULL,
+    phone TEXT,
+    email TEXT,
+    PRIMARY KEY (business_id, id)
+);
+CREATE TABLE IF NOT EXISTS appointments (
+    id TEXT PRIMARY KEY,
+    business_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    service_id TEXT NOT NULL,
+    specialist TEXT NOT NULL DEFAULT '',
+    starts_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    role TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cases (
+    id TEXT PRIMARY KEY,
+    business_id TEXT NOT NULL,
+    appointment_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    winner_client_id TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS exclusions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dialogues (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    link TEXT,
+    position INTEGER NOT NULL,
+    link_sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dialogue_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    client_id TEXT,
+    client_name TEXT,
+    channel TEXT,
+    mode TEXT,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    external_id TEXT,
+    confirmation_url TEXT,
+    status TEXT NOT NULL
+);
+"""
+
+
+def connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+
+def seed(conn: sqlite3.Connection, businesses: tuple[Business, ...]) -> None:
+    count = conn.execute("SELECT COUNT(*) AS n FROM businesses").fetchone()["n"]
+    if count:
+        return
+    for business in businesses:
+        conn.execute(
+            "INSERT INTO businesses (id, kind, name, city, deposit_rate) VALUES (?, ?, ?, ?, ?)",
+            (
+                business.id,
+                business.kind,
+                business.name,
+                business.city,
+                format(business.deposit_rate, "f"),
+            ),
+        )
+        service = business.service
+        conn.execute(
+            """
+            INSERT INTO services (business_id, id, name, price, currency, duration_minutes)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                business.id,
+                service.id,
+                service.name,
+                format(service.price, "f"),
+                service.currency,
+                service.duration_minutes,
+            ),
+        )
+        for person in business.people:
+            conn.execute(
+                """
+                INSERT INTO clients (business_id, id, name, has_telegram, phone, email)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    business.id,
+                    person.id,
+                    person.name,
+                    1 if person.has_telegram else 0,
+                    person.phone,
+                    person.email,
+                ),
+            )
+        freed = business.freed
+        conn.execute(
+            """
+            INSERT INTO appointments (
+                id, business_id, client_id, service_id, specialist, starts_at, status, role
+            ) VALUES (?, ?, ?, ?, ?, ?, 'booked', 'freed')
+            """,
+            (
+                freed.appointment_id,
+                business.id,
+                freed.cancelled_client_id,
+                freed.service_id,
+                freed.specialist,
+                moment_iso(freed.starts_at),
+            ),
+        )
+        for visit in business.visits:
+            conn.execute(
+                """
+                INSERT INTO appointments (
+                    id, business_id, client_id, service_id, specialist, starts_at, status, role
+                ) VALUES (?, ?, ?, ?, '', ?, 'booked', 'visit')
+                """,
+                (
+                    visit.id,
+                    business.id,
+                    visit.client_id,
+                    visit.service_id,
+                    moment_iso(visit.starts_at),
+                ),
+            )
+    conn.commit()
+
+
+def parse_local(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        from ranshe.errors import PrecheckError
+
+        raise PrecheckError(f"Время без часового пояса: {value}")
+    return parsed
+
+
+def decimal_of(value: str) -> Decimal:
+    return Decimal(value)
+
+
+class Store:
+    """One connection. Handlers take the lock for each request."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.conn = connect(path)
+        self.lock = threading.Lock()
+        init_db(self.conn)

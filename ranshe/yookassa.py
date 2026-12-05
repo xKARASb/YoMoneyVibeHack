@@ -1,30 +1,33 @@
-"""Invoice for exactly 5% of the service price through the YooKassa MCP server.
+"""Deposit payment through the YooKassa MCP server.
 
-The pay link is not opened. Opening the invoice page is what creates the payment.
-The amount is checked with get_invoice before the link is returned.
-This slice only issues an invoice.
+The test shop does not support invoice tools. This client calls only
+create_payment and get_payment. The confirmation URL is not opened.
+The amount is checked on create_payment and again with get_payment
+before the link is returned. A later confirm reads get_payment and
+treats the payment as paid only when that read says succeeded.
 """
 
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from urllib.parse import urlparse
 
-from ranshe.clock import iso_utc, parse_utc
 from ranshe.errors import PrecheckError
 from ranshe.money import deposit_amount, money_string, rate_label
 
+_LINK_STATUSES = {"pending", "waiting_for_capture"}
+_READ_STATUSES = _LINK_STATUSES | {"succeeded", "canceled"}
+
 
 @dataclass(frozen=True)
-class Invoice:
+class Payment:
     amount: Decimal
     currency: str
     url: str
     mode: str
-    invoice_id: str | None
-    expires_at: datetime
+    payment_id: str | None
+    status: str
     mcp_calls: tuple[str, ...]
 
 
@@ -32,12 +35,12 @@ def dry_run_link(business_id: str) -> str:
     return f"https://dry-run.invalid/ranshe/FAKE-NOT-A-CHARGE/{business_id}"
 
 
-class DryRunInvoicer:
-    """No token: print the amount and a fake link. Do not create a charge."""
+class DryRunPayments:
+    """No token: return the amount and a fake confirmation URL. Do not create a charge."""
 
     mode = "dry-run"
 
-    def create_deposit(
+    def create_payment(
         self,
         *,
         business_id: str,
@@ -45,23 +48,27 @@ class DryRunInvoicer:
         price: Decimal,
         rate: Decimal,
         amount: Decimal,
-        expires_at,
-    ) -> Invoice:
+    ) -> Payment:
         expected = deposit_amount(price, rate)
         if amount != expected:
-            raise PrecheckError("Сухой прогон отказался выставить сумму, отличную от аванса бизнеса.")
-        return Invoice(
+            raise PrecheckError("Сухой прогон отказался создать платёж на сумму, отличную от аванса бизнеса.")
+        return Payment(
             amount=expected,
             currency="RUB",
             url=dry_run_link(business_id),
             mode=self.mode,
-            invoice_id=None,
-            expires_at=expires_at,
+            payment_id=None,
+            status="dry-run",
             mcp_calls=(),
         )
 
+    def get_payment(self, payment_id: str) -> Payment:
+        raise PrecheckError(
+            "В сухом прогоне get_payment не ходит в ЮKassa и не подтверждает оплату."
+        )
 
-class YooKassaMcpInvoicer:
+
+class YooKassaMcpPayments:
     def __init__(
         self,
         token: str,
@@ -84,9 +91,9 @@ class YooKassaMcpInvoicer:
         self._ready = False
 
     def __repr__(self) -> str:
-        return f"YooKassaMcpInvoicer(url={self._url!r})"
+        return f"YooKassaMcpPayments(url={self._url!r})"
 
-    def create_deposit(
+    def create_payment(
         self,
         *,
         business_id: str,
@@ -94,67 +101,85 @@ class YooKassaMcpInvoicer:
         price: Decimal,
         rate: Decimal,
         amount: Decimal,
-        expires_at,
-    ) -> Invoice:
+    ) -> Payment:
         expected = deposit_amount(price, rate)
         if amount != expected:
-            raise PrecheckError("Сумма счёта должна совпадать с авансом бизнеса.")
+            raise PrecheckError("Сумма платежа должна совпадать с авансом бизнеса.")
         self._ensure_ready()
         tools = self._list_tools()
-        if "create_invoice" not in tools or "get_invoice" not in tools:
+        if "create_payment" not in tools or "get_payment" not in tools:
             raise PrecheckError(
-                "MCP-токен задан, но create_invoice или get_invoice недоступны. "
-                "В тестовом магазине ЮKassa счетов нет. "
-                "Счёт не создан, сообщение не отправлено."
+                "MCP-токен задан, но create_payment или get_payment недоступны. "
+                "Платёж не создан, сообщение не отправлено."
             )
-        expires = iso_utc(expires_at)
         description = _description(service_name, price, rate)
-        arguments = {
+        arguments: dict = {
             "amount": {"value": money_string(expected), "currency": "RUB"},
-            "expires_at": expires,
             "description": description,
-            "cart": [
-                {
-                    "description": description,
-                    "price": {"value": money_string(expected), "currency": "RUB"},
-                    "quantity": 1,
-                }
-            ],
         }
-        created = _unwrap(self._call("create_invoice", arguments))
+        if self._gateway_id:
+            arguments["gateway_id"] = self._gateway_id
+        created = _unwrap(self._call("create_payment", arguments))
         try:
-            self._check_invoice(created, expected, expires_at, require_url=True)
+            self._check_for_link(created, expected)
         except PrecheckError as error:
-            invoice_id = created.get("id")
-            suffix = f" Счёт {invoice_id} не передаётся." if invoice_id else ""
+            payment_id = created.get("id")
+            suffix = f" Платёж {payment_id} не передаётся." if payment_id else ""
             raise PrecheckError(f"{error}{suffix} Сообщение не отправлено.") from error
-        invoice_id = str(created["id"])
+        payment_id = str(created["id"])
         try:
-            fetched = _unwrap(self._call("get_invoice", {"id": invoice_id}))
-            self._check_invoice(fetched, expected, expires_at, require_url=False)
+            fetched = _unwrap(self._call("get_payment", {"id": payment_id}))
+            fetched_amount = _amount(fetched)
         except PrecheckError as error:
             raise PrecheckError(
-                f"Счёт {invoice_id} не прошёл сверку. Ссылка не передаётся и сообщение не отправляется. "
+                f"Платёж {payment_id} не прошёл сверку. Ссылка не передаётся и сообщение не отправляется. "
                 f"{error}"
             ) from error
-        if str(fetched.get("id")) != invoice_id:
+        if str(fetched.get("id")) != payment_id:
             raise PrecheckError(
-                f"get_invoice вернул другой счёт, не {invoice_id}. Сообщение не отправлено."
+                f"get_payment вернул другой платёж, не {payment_id}. Сообщение не отправлено."
             )
-        fetched_url = fetched.get("url")
-        if fetched_url and fetched_url != created["url"]:
+        if fetched_amount != expected:
             raise PrecheckError(
-                f"Ссылка счёта {invoice_id} при сверке не совпала. Сообщение не отправлено."
+                f"Сумма при сверке {money_string(fetched_amount)} RUB не равна предоплате "
+                f"{money_string(expected)} RUB. Ссылка не передаётся."
             )
-        url = _https_invoice_url(str(created["url"]))
-        return Invoice(
+        fetched_url = fetched.get("confirmation_url")
+        if fetched_url and fetched_url != created["confirmation_url"]:
+            raise PrecheckError(
+                f"Ссылка платежа {payment_id} при сверке не совпала. Сообщение не отправлено."
+            )
+        url = _https_confirmation_url(str(created["confirmation_url"]))
+        return Payment(
             amount=expected,
             currency="RUB",
             url=url,
             mode=self.mode,
-            invoice_id=invoice_id,
-            expires_at=expires_at,
-            mcp_calls=("create_invoice", "get_invoice"),
+            payment_id=payment_id,
+            status=str(created.get("status") or ""),
+            mcp_calls=("create_payment", "get_payment"),
+        )
+
+    def get_payment(self, payment_id: str) -> Payment:
+        if not payment_id:
+            raise PrecheckError("Нет id платежа для get_payment.")
+        self._ensure_ready()
+        fetched = _unwrap(self._call("get_payment", {"id": payment_id}))
+        if str(fetched.get("id")) != payment_id:
+            raise PrecheckError(f"get_payment вернул другой платёж, не {payment_id}.")
+        amount = _amount(fetched)
+        status = str(fetched.get("status") or "")
+        if status not in _READ_STATUSES:
+            raise PrecheckError(f"Неизвестный статус платежа: {status}.")
+        url = str(fetched.get("confirmation_url") or "")
+        return Payment(
+            amount=amount,
+            currency="RUB",
+            url=url,
+            mode=self.mode,
+            payment_id=payment_id,
+            status=status,
+            mcp_calls=("get_payment",),
         )
 
     def _ensure_ready(self) -> None:
@@ -188,51 +213,24 @@ class YooKassaMcpInvoicer:
             cursor = result.get("nextCursor")
             if not cursor:
                 return names
-        raise PrecheckError("MCP tools/list не закончился. Счёт не создан.")
+        raise PrecheckError("MCP tools/list не закончился. Платёж не создан.")
 
     def _call(self, name: str, arguments: dict) -> dict:
-        if name not in {"create_invoice", "get_invoice"}:
+        if name not in {"create_payment", "get_payment"}:
             raise PrecheckError(f"Инструмент {name} в этом срезе не вызывается.")
         return self._rpc("tools/call", {"name": name, "arguments": arguments})
 
-    def _check_invoice(
-        self,
-        payload: dict,
-        expected: Decimal,
-        slot: datetime,
-        *,
-        require_url: bool,
-    ) -> None:
-        amount_raw = payload.get("amount") or {}
-        try:
-            value = Decimal(str(amount_raw["value"])).quantize(Decimal("0.01"))
-            currency = str(amount_raw["currency"])
-        except (KeyError, TypeError, ArithmeticError) as error:
-            raise PrecheckError("Ответ MCP без суммы счёта.") from error
-        if value != expected or currency != "RUB":
+    def _check_for_link(self, payload: dict, expected: Decimal) -> None:
+        value = _amount(payload)
+        if value != expected:
             raise PrecheckError(
-                f"Сумма на счёте {value} {currency} не равна предоплате "
+                f"Сумма платежа {money_string(value)} {_currency(payload)} не равна предоплате "
                 f"{money_string(expected)} RUB."
             )
         status = payload.get("status")
-        if status != "pending":
-            raise PrecheckError(f"Счёт в статусе {status}. Ссылка не отправляется.")
-        if require_url:
-            _https_invoice_url(str(payload.get("url") or ""))
-        expires_at = payload.get("expires_at")
-        if not expires_at:
-            raise PrecheckError("В ответе нет срока счёта. Ссылка не отправляется.")
-        actual = parse_utc(str(expires_at))
-        delta = abs((actual - slot.astimezone(timezone.utc)).total_seconds())
-        if delta > 90:
-            raise PrecheckError(
-                f"Срок счёта {expires_at} не совпадает со слотом. Ссылка не отправляется."
-            )
-        now = datetime.now(timezone.utc)
-        if actual <= now:
-            raise PrecheckError("Срок счёта уже прошёл. Ссылка не отправляется.")
-        if actual - now > timedelta(days=30):
-            raise PrecheckError("Срок счёта больше 30 дней. Ссылка не отправляется.")
+        if status not in _LINK_STATUSES:
+            raise PrecheckError(f"Платёж в статусе {status}. Ссылка не отправляется.")
+        _https_confirmation_url(str(payload.get("confirmation_url") or ""))
 
     def _rpc(self, method: str, params: dict | None, *, notification: bool = False) -> dict:
         self._rpc_id += 1
@@ -294,13 +292,13 @@ class YooKassaMcpInvoicer:
         return http.urllib_post(url, headers, body, timeout)
 
 
-def build_invoicer(env: Mapping[str, str]):
+def build_payments(env: Mapping[str, str]):
     token = env.get("YOOKASSA_MCP_TOKEN", "").strip()
     if not token:
-        return DryRunInvoicer()
+        return DryRunPayments()
     url = (env.get("YOOKASSA_MCP_URL") or "https://mcp.yookassa.ru").strip()
     gateway = env.get("YOOKASSA_GATEWAY_ID", "").strip()
-    return YooKassaMcpInvoicer(token=token, url=url, gateway_id=gateway)
+    return YooKassaMcpPayments(token=token, url=url, gateway_id=gateway)
 
 
 def parse_mcp_body(body: bytes, content_type: str) -> dict:
@@ -346,7 +344,7 @@ def _unwrap(result: dict) -> dict:
         text = _tool_text(result) or "ошибка инструмента"
         raise PrecheckError(f"Инструмент MCP вернул ошибку: {text[:300]}")
     structured = result.get("structuredContent")
-    if isinstance(structured, dict) and "amount" in structured:
+    if isinstance(structured, dict) and ("amount" in structured or "confirmation_url" in structured):
         return structured
     if "amount" in result and "id" in result:
         return result
@@ -371,14 +369,31 @@ def _json_object(text: str) -> dict:
         start = text.find("{")
         end = text.rfind("}")
         if start < 0 or end <= start:
-            raise PrecheckError("Ответ MCP не содержит JSON счёта.")
+            raise PrecheckError("Ответ MCP не содержит JSON платежа.")
         value = json.loads(text[start : end + 1])
     if not isinstance(value, dict):
-        raise PrecheckError("JSON счёта должен быть объектом.")
+        raise PrecheckError("JSON платежа должен быть объектом.")
     return value
 
 
-def _https_invoice_url(url: str) -> str:
+def _amount(payload: dict) -> Decimal:
+    amount_raw = payload.get("amount") or {}
+    try:
+        value = Decimal(str(amount_raw["value"])).quantize(Decimal("0.01"))
+        currency = str(amount_raw["currency"])
+    except (KeyError, TypeError, ArithmeticError) as error:
+        raise PrecheckError("Ответ MCP без суммы платежа.") from error
+    if currency != "RUB":
+        raise PrecheckError(f"Валюта платежа {currency}, ожидается RUB.")
+    return value
+
+
+def _currency(payload: dict) -> str:
+    amount_raw = payload.get("amount") or {}
+    return str(amount_raw.get("currency") or "")
+
+
+def _https_confirmation_url(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if (
@@ -387,16 +402,14 @@ def _https_invoice_url(url: str) -> str:
         or parsed.username
         or host in {"dry-run.invalid", "pay-link.invalid"}
     ):
-        raise PrecheckError("Ссылка счёта должна быть https и не учебной.")
+        raise PrecheckError("Ссылка на оплату должна быть https и не учебной.")
     return url
 
 
 def _description(service_name: str, price: Decimal, rate: Decimal) -> str:
-    text = (
-        f"Предоплата {rate_label(rate)} от {money_string(price)} RUB: {service_name}"
-    )
+    text = f"Предоплата {rate_label(rate)} от {money_string(price)} RUB: {service_name}"
     if len(text) > 128:
-        raise PrecheckError("Описание счёта длиннее 128 символов.")
+        raise PrecheckError("Описание платежа длиннее 128 символов.")
     return text
 
 
